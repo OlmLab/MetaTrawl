@@ -1,8 +1,10 @@
 """Release packaging keeps the native profiler installed but aligners opt-in."""
 
+import ast
 from pathlib import Path
 import re
 import runpy
+import shlex
 import tomllib
 
 from packaging.requirements import Requirement
@@ -111,3 +113,18 @@ def test_native_parity_harness_does_not_run_in_spawned_worker(monkeypatch):
     harness = ROOT / "conda-recipe/zipstrain-rust-profiler/run_test.py"
     namespace = runpy.run_path(str(harness), run_name="__mp_main__")
     assert callable(namespace["main"])
+
+
+def test_bioconda_inline_python_survives_yaml_line_wrapping():
+    """Conda can interpret brackets on wrapped YAML lines as build selectors."""
+    for name in ("metatrawl", "zipstrain-rust-profiler"):
+        recipe = (ROOT / "conda-recipe" / name / "meta.yaml").read_text()
+        commands = [line.removeprefix("    - ") for line in recipe.splitlines()
+                    if line.startswith("    - python -c ")]
+        assert commands
+        for command in commands:
+            assert "[" not in command and "]" not in command, command
+            parts = shlex.split(command)
+            assert parts[:2] == ["python", "-c"]
+            assert len(parts) == 3
+            ast.parse(parts[2])
