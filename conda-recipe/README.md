@@ -18,6 +18,12 @@ Rust profiler `>=0.2.0,<0.3`, and Polars `>=1.36.1,<3`. Preserve these bounds
 when updating the recipe; changing only the version and archive hash is not
 sufficient for this major release.
 
+Python 3.12 is the minimum runtime version. The noarch MetaTrawl package is
+built and tested with Python 3.12. The native profiler follows Bioconda's
+supported Python build variants and skips versions below 3.12. Its host
+requirement must stay unversioned so the solver respects the selected build
+variant instead of choosing a newer, unsupported interpreter independently.
+
 ZipStrain 2.0.0 is available in Bioconda. This update includes the native
 profiler 0.2.0 recipe alongside MetaTrawl so both can be tested together:
 

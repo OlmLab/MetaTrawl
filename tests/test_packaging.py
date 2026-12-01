@@ -5,6 +5,7 @@ import re
 import tomllib
 
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +37,11 @@ def test_container_includes_both_alignment_and_profiling_alternatives():
 
 
 def _conda_run_requirements(recipe):
-    run = re.search(r"^  run:\n(.*?)(?=^\S)", recipe.read_text(), re.MULTILINE | re.DOTALL)
+    source = recipe.read_text()
+    minimum = re.search(r'{% set python_min = "([^"]+)" %}', source)
+    if minimum is not None:
+        source = source.replace("{{ python_min }}", minimum.group(1))
+    run = re.search(r"^  run:\n(.*?)(?=^\S)", source, re.MULTILINE | re.DOTALL)
     assert run is not None
     return {requirement.name: requirement for requirement in (
         Requirement(line.strip()[2:]) for line in run.group(1).splitlines()
@@ -68,3 +73,19 @@ def test_bioconda_rebuild_and_native_v2_fixture_harness():
     assert "009375813bf01ba4404e728fc763c159dbf01b2f9f580d8f83fb7e22298930f8" in harness
     assert "pytest.main(" in harness
     assert "test.test_installed_backend_matches_python_fixture(output)" not in harness
+
+
+def test_bioconda_python_minimum_and_build_variants():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    supported = SpecifierSet(project["requires-python"])
+    assert "3.11" not in supported
+    assert "3.12" in supported
+    meta = (ROOT / "conda-recipe/metatrawl/meta.yaml").read_text()
+    assert '{% set python_min = "3.12" %}' in meta
+    assert "  host:\n    - python {{ python_min }}\n" in meta
+    assert "  run:\n    - python >={{ python_min }}\n" in meta
+    assert "  requires:\n    - python {{ python_min }}\n" in meta
+    native = (ROOT / "conda-recipe/zipstrain-rust-profiler/meta.yaml").read_text()
+    assert "  skip: true  # [py<312]\n" in native
+    assert "  host:\n    - python\n" in native
+    assert "  run:\n    - python >=3.12\n" in native
