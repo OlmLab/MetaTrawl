@@ -2,10 +2,12 @@
 
 from pathlib import Path
 import re
+import runpy
 import tomllib
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,3 +91,23 @@ def test_bioconda_python_minimum_and_build_variants():
     assert "  skip: true  # [py<312]\n" in native
     assert "  host:\n    - python\n" in native
     assert "  run:\n    - python >=3.12\n" in native
+
+
+def test_bioconda_recipes_exclude_incompatible_duckdb_major():
+    for name in ("metatrawl", "zipstrain-rust-profiler"):
+        recipe = ROOT / "conda-recipe" / name / "meta.yaml"
+        supported = _conda_run_requirements(recipe)["duckdb"].specifier
+        assert supported == SpecifierSet(">=1.1,<2")
+        assert "1.5.6" in supported
+        assert "2.0.0" not in supported
+        assert "2.0.1" not in supported
+
+
+def test_native_parity_harness_does_not_run_in_spawned_worker(monkeypatch):
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("Spawned workers must not rerun the parity test launcher")
+
+    monkeypatch.setattr(pytest, "main", unexpected_run)
+    harness = ROOT / "conda-recipe/zipstrain-rust-profiler/run_test.py"
+    namespace = runpy.run_path(str(harness), run_name="__mp_main__")
+    assert callable(namespace["main"])

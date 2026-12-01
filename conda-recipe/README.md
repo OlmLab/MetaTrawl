@@ -14,9 +14,14 @@ Update that recipe for each PyPI release rather than adding a second package.
 | SHA256 | `33ec73742d9b297c1ebee5d173b07d3075c088c04b3acd4f62599b5bc3858801` |
 
 The runtime requirements must include ZipStrain `>=2.0.0,<3`, its native
-Rust profiler `>=0.2.0,<0.3`, and Polars `>=1.36.1,<3`. Preserve these bounds
+Rust profiler `>=0.2.0,<0.3`, Polars `>=1.36.1,<3`, and DuckDB `>=1.1,<2`.
+Preserve these bounds
 when updating the recipe; changing only the version and archive hash is not
 sufficient for this major release.
+
+DuckDB 2 removes `fetch_arrow_table()`, which ZipStrain 2.0.0 still uses.
+Both recipes keep the DuckDB 1.x requirement from ZipStrain's Python metadata
+until its profiling code supports the newer API.
 
 Python 3.12 is the minimum runtime version. The noarch MetaTrawl package is
 built and tested with Python 3.12. The native profiler follows Bioconda's
