@@ -9,7 +9,7 @@ Update that recipe for each PyPI release rather than adding a second package.
 | Field | Value |
 | --- | --- |
 | Version | `2.1.0` |
-| Build number | `0` |
+| Build number | `1` |
 | PyPI sdist | `metatrawl-2.1.0.tar.gz` |
 | SHA256 | `33ec73742d9b297c1ebee5d173b07d3075c088c04b3acd4f62599b5bc3858801` |
 
@@ -18,14 +18,15 @@ Rust profiler `>=0.2.0,<0.3`, and Polars `>=1.36.1,<3`. Preserve these bounds
 when updating the recipe; changing only the version and archive hash is not
 sufficient for this major release.
 
-The ZipStrain and native-plugin updates must be available first:
+ZipStrain 2.0.0 is available in Bioconda. This update includes the native
+profiler 0.2.0 recipe alongside MetaTrawl so both can be tested together:
 
 - [ZipStrain 2.0.0 update](https://github.com/bioconda/bioconda-recipes/pull/72008)
-- [Rust profiler 0.2.0 update](https://github.com/bioconda/bioconda-recipes/pull/70147)
+- [Combined MetaTrawl and Rust profiler update](https://github.com/bioconda/bioconda-recipes/pull/72016)
 
-Until they are merged and published, use PyPI or the MetaTrawl 2 containers.
-The historical plugin recipe included in this directory is not the v2 recipe;
-the plugin's current packaging is maintained with ZipStrain and upstream Bioconda.
+MetaTrawl 2.1.0 build 0 was published with stale ZipStrain 1.x requirements.
+Build 1 corrects those requirements. Until build 1 and the native profiler
+0.2.0 are published, use PyPI or the MetaTrawl 2 containers.
 
 ## Verify the source artifact
 
@@ -38,26 +39,29 @@ curl -fsSL https://pypi.org/pypi/metatrawl/2.1.0/json |
 
 ## Submit and test
 
-On a branch of your Bioconda fork, replace only
-`recipes/metatrawl/meta.yaml` with `conda-recipe/metatrawl/meta.yaml`, run the
-recipe checks, and open a pull request against `bioconda/bioconda-recipes:master`.
+On a branch of your Bioconda fork, copy both `conda-recipe/metatrawl` and
+`conda-recipe/zipstrain-rust-profiler` into `recipes/`, run the recipe checks,
+and open a pull request against `bioconda/bioconda-recipes:master`.
 Use build number `0` for a new upstream version. Increment it only for a
 recipe-only rebuild of the same version.
 
 ```bash
-bioconda-utils lint recipes config.yml --packages metatrawl
-bioconda-utils build recipes config.yml --packages metatrawl
+bioconda-utils lint recipes config.yml --packages zipstrain-rust-profiler metatrawl
+bioconda-utils build recipes config.yml --packages zipstrain-rust-profiler metatrawl
 ```
 
 The recipe installs from the source distribution without pip dependency
 resolution and declares all runtime dependencies explicitly. Tests cover the
 CLI, schema-v2 initialization, pair API imports, and native backend loading.
+The native recipe runs the complete upstream parity suite with pytest,
+including its catalog fixtures and high-depth read-count regressions. Fixture
+hashes must match the published source archive, and skipped tests are errors.
 Bioinformatics tools remain Conda runtime dependencies; bwa-mem3 stays optional.
 
 After the dependencies and MetaTrawl recipe have been published:
 
 ```bash
-conda create -n metatrawl-2 -c conda-forge -c bioconda metatrawl=2.1.0
+conda create -n metatrawl-2 --strict-channel-priority -c conda-forge -c bioconda 'metatrawl=2.1.0=*_1'
 conda activate metatrawl-2
 metatrawl check
 ```
