@@ -1,6 +1,7 @@
-# Database schema v2
+# ZipStrain 2 storage in database schemas v2 and v3
 
-MetaTrawl 2.x requires ZipStrain 2.x and creates schema-v2 project databases.
+MetaTrawl 2.x requires ZipStrain 2.x. MetaTrawl 2.2 adds project metadata
+without changing profile storage. See [schema-v3 migration](scopes.md).
 The package version, project schema version, and ZipStrain profile schema are
 separate identities. Existing genome-view files and comparison databases are
 not converted by opening a project database.

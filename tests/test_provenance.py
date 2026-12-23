@@ -366,8 +366,8 @@ def test_database_cli_template_and_history(tmp_path):
     history=runner.invoke(cli,['database','history','--db',str(path)])
     assert history.exit_code==0,history.output
     assert 'compatibility-override' in history.output
-    for removed in ('migrate','declare-contract'):
-        assert runner.invoke(cli,['database',removed,'--help']).exit_code!=0
+    assert runner.invoke(cli,['database','migrate','--help']).exit_code == 0
+    assert runner.invoke(cli,['database','declare-contract','--help']).exit_code != 0
 
 
 def test_reopen_never_selects_from_profile_positions(tmp_path):

@@ -36,6 +36,10 @@ class WorkflowRuntime:
     def threads(self, stage: str) -> int:
         return self.config.stage(stage).threads
 
+    def staging_path(self, stage: str) -> str | None:
+        setting = self.config.stage(stage)
+        return setting.node_local_path if setting.node_local else None
+
     def run(self, stage: str, cmd: Sequence[str], *, sample: str, stdout_file: Path | None = None):
         setting = self.config.stage(stage)
         with self._limits[stage]:

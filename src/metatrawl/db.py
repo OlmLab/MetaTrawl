@@ -302,6 +302,7 @@ class ProfileStorageConfig:
 def connect(
     db_path: str | Path,
     *,
+    scope: str | None = None,
     memory_limit_gb: float | None = None,
     threads: int | None = None,
 ) -> duckdb.DuckDBPyConnection:
@@ -312,7 +313,7 @@ def connect(
     try:
         provenance.check_schema(conn, writable=True)
         _apply_connection_settings(conn, memory_limit_gb=memory_limit_gb, threads=threads)
-        init_schema(conn)
+        init_schema(conn, scope=scope)
     except Exception:
         conn.close()
         raise
@@ -380,12 +381,12 @@ def _apply_connection_settings(
         conn.execute(f"SET threads = {resolved_threads}")
 
 
-def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
+def init_schema(conn: duckdb.DuckDBPyConnection, *, scope: str | None = None) -> None:
     """Create and lightly migrate registry tables."""
     provenance.check_schema(conn, writable=True)
     # Version metadata comes first, so an interrupted first open can never leave
     # registry tables that look like an unversioned MetaTrawl 0.x database.
-    provenance.install_metadata(conn)
+    provenance.install_metadata(conn, scope=scope)
     conn.execute(SCHEMA_SQL)
     conn.execute("ALTER TABLE sra_runs ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'added'")
     conn.execute("ALTER TABLE profiles ADD COLUMN IF NOT EXISTS gene_stats_file VARCHAR")
@@ -824,15 +825,17 @@ def import_profile_bundles(
     conn.execute("BEGIN TRANSACTION")
     try:
         for bundle in bundles:
+            manifest = provenance.read_manifest(bundle.profile_file, bundle.run_id, bundle.provenance_file)
             provenance.record_import(
                 conn, sample_id=bundle.run_id,
-                manifest=provenance.read_manifest(bundle.profile_file, bundle.run_id, bundle.provenance_file),
+                manifest=manifest,
                 allow=allow_incompatible_profiles, run_id=workflow_run_id,
                 storage_mode=storage.mode,
             )
             _import_profile_bundle_rows(
                 conn,
                 bundle,
+                resolutions=manifest["details"].get("reference_resolutions") if manifest else None,
                 storage=storage,
                 cache_dir=cache_dir,
                 reference_cache=reference_cache,
@@ -873,6 +876,7 @@ def _import_profile_bundle_rows(
     *,
     storage: ProfileStorageConfig,
     cache_dir: Path | None,
+    resolutions: dict | None = None,
     reference_cache: allele_mask.AlleleMaskWriteCache | None = None,
 ) -> None:
     sample_id = bundle.run_id
@@ -905,7 +909,8 @@ def _import_profile_bundle_rows(
     if bundle.gene_stats_file is not None:
         _insert_gene_stats(conn, sample_id=sample_id, stats_file=bundle.gene_stats_file)
     if bundle.sylph_abundance_file is not None:
-        _insert_sylph_abundance(conn, sample_id=sample_id, abundance_file=bundle.sylph_abundance_file)
+        _insert_sylph_abundance(conn, sample_id=sample_id, abundance_file=bundle.sylph_abundance_file,
+                                resolutions=resolutions)
 
     created_at = float(existing[0]) if existing is not None else now
     conn.execute(
@@ -1890,8 +1895,10 @@ def _insert_registered_frame(
         conn.unregister(view_name)
 
 
-def _insert_sylph_abundance(conn: duckdb.DuckDBPyConnection, *, sample_id: str, abundance_file: Path) -> None:
+def _insert_sylph_abundance(conn: duckdb.DuckDBPyConnection, *, sample_id: str, abundance_file: Path,
+                            resolutions: dict | None = None) -> None:
     from metatrawl.sylph import numeric_column, read_sylph_table
+    from metatrawl.references import reference_id
 
     df = read_sylph_table(abundance_file)
     semantic_genome_col = _first_existing(df, ["genome", "genome_name"])
@@ -1903,37 +1910,22 @@ def _insert_sylph_abundance(conn: duckdb.DuckDBPyConnection, *, sample_id: str, 
     if genome_col is None and accession_col is None:
         raise ValueError("sylph_abundance_file missing a genome/accession column")
     source_col = accession_col or genome_col
-    canonical_accession = (
-        pl.col(source_col)
-        .cast(pl.Utf8)
-        .str.extract(ACCESSION_PATTERN.pattern, 1)
-        .str.to_uppercase()
-    )
+    ids = [reference_id(v or "") for v in df[source_col].cast(pl.Utf8).to_list()]
+    canonical_accession = pl.Series("accession", ids, dtype=pl.String)
     genome_expr = (
         pl.col(semantic_genome_col).cast(pl.Utf8)
         if semantic_genome_col is not None
         else canonical_accession
     )
+    if resolutions:
+        genome_expr = pl.Series("genome", [(resolutions.get(v) or {}).get("effective", v)
+                                            for v in ids], dtype=pl.String)
     df = df.select(
         pl.lit(sample_id).alias("sample_id"),
         genome_expr.alias("genome"),
         canonical_accession.alias("accession"),
         (pl.col(abundance_col).cast(pl.Float64) if abundance_col else pl.lit(None, dtype=pl.Float64)).alias("abundance"),
     )
-    if df["accession"].null_count():
-        bad_values = (
-            read_sylph_table(abundance_file)
-            .filter(canonical_accession.is_null())
-            .get_column(source_col)
-            .cast(pl.Utf8)
-            .unique()
-            .head(5)
-            .to_list()
-        )
-        raise ValueError(
-            "sylph_abundance_file contains genome values without a recognizable "
-            f"GCF/GCA accession: {', '.join(bad_values)}"
-        )
     conn.register("_metatrawl_sylph_abundance", df)
     try:
         conn.execute("INSERT INTO sylph_abundance SELECT * FROM _metatrawl_sylph_abundance")

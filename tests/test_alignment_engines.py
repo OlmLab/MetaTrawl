@@ -375,7 +375,8 @@ def test_adapter_entry_point_protocol(monkeypatch):
 
 @pytest.mark.parametrize("name", ["bowtie2", "bwa-mem3"])
 @pytest.mark.parametrize("layout", ["single", "paired", "mixed", "mixed-gz"])
-def test_native_alignment_to_sorted_bam_when_installed(tmp_path, name, layout):
+@pytest.mark.parametrize("staged", [False, True])
+def test_native_alignment_to_sorted_bam_when_installed(tmp_path, name, layout, staged):
     engine = alignment.get_alignment_engine(name)
     required = {engine.index_command(Path("ref"), 1)[0], name, "samtools"}
     if any(shutil.which(command) is None for command in required):
@@ -411,11 +412,20 @@ def test_native_alignment_to_sorted_bam_when_installed(tmp_path, name, layout):
             orphan_file.write_text(orphan_records)
         reads.insert(0, orphan_file)
     config = WorkflowConfig.legacy(threads=2, sample_count=1)
+    roots = [tmp_path / "index scratch", tmp_path / "align scratch"]
+    if staged:
+        for stage, root in zip(("bowtie_build", "alignment"), roots):
+            root.mkdir()
+            config.stages[stage] = replace(config.stage(stage), node_local=True, node_local_path=str(root))
     runtime = WorkflowRuntime(config, state_dir=tmp_path / "state", logger=WorkflowLogger())
     engine.prepare_index(runtime, ref, sample="native")
     assert engine.index_complete(ref)
     bam = tmp_path / "result.bam"
-    runtime.run_shell("alignment", engine.bam_command(ref, reads, 2, bam), sample="native")
+    engine.align(runtime, ref, reads, bam, sample="native")
+    if staged:
+        assert all(not list(root.iterdir()) for root in roots)
+        assert not list(tmp_path.glob(".metatrawl-publish.*"))
+        assert all(path.is_file() for path in reads)
     subprocess.run(["samtools", "quickcheck", str(bam)], check=True)
     header = subprocess.check_output(["samtools", "view", "-H", str(bam)], text=True)
     assert "SO:coordinate" in header

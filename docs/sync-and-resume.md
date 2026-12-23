@@ -54,7 +54,12 @@ without submitting conversion retries. Rerunning `sync-profile` retries the
 download. A retained archive is reused if conversion failed. Ensure enough
 scratch space for the archive, FASTQs, and conversion temporary files.
 
-New SRA conversions write to an isolated `.fasterq/` directory under that
+With [node-local staging](workflow-configuration.md#node-local-staging), both
+download and conversion run in one job. A previously retained shared archive
+can still be used. New archives stay local, so a failed conversion normally
+repeats the download. Only completed FASTQs are copied back.
+
+By default SRA conversions write to an isolated `.fasterq/` directory under that
 sample's scratch, including their temporary files. A pending marker prevents
 partially written FASTQs from being reused after interruption. Only successful
 conversion publishes the reads and clears the marker; retries overwrite only

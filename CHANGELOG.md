@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0 (unreleased)
+
+- Opt in to [node-local staging](docs/workflow-configuration.md#node-local-staging)
+  for SRA downloads, Sylph, index builds, alignment, and profiling.
+
+- New projects have a prokaryotic or viral scope. Gene calling uses a common
+  engine interface with Prodigal and Prodigal-GV adapters.
+- Schema v3 records scope and resolved references. Native v2 databases need
+  an explicit `metatrawl db migrate` before further writes.
+- Track Sylph database content, resolve superseded assembly versions, and
+  support local FASTA collections. See [the scope guide](docs/scopes.md).
+
 ## 2.1.0
 
 ### Changed

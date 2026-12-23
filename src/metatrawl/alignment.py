@@ -7,6 +7,8 @@ from importlib.metadata import entry_points
 from pathlib import Path
 import shlex
 
+from metatrawl.staging import StageIO, staging_path
+
 
 def _nonempty(path: Path) -> bool:
     return path.is_file() and path.stat().st_size > 0
@@ -81,17 +83,52 @@ class AlignmentEngine(ABC):
     def scientific_contract(self) -> dict:
         """Identify alignment semantics, excluding operational thread counts."""
 
+    def index_families(self, reference: Path) -> list[list[Path]]:
+        """Alternative complete sidecar sets for this reference."""
+        return [self.index_paths(reference)]
+
+    def complete_index_paths(self, reference: Path) -> list[Path]:
+        return next((group for group in self.index_families(reference)
+                     if group and all(_nonempty(path) for path in group)), [])
+
     def index_complete(self, reference: Path) -> bool:
-        return all(_nonempty(path) for path in self.index_paths(reference))
+        return bool(self.complete_index_paths(reference))
 
     def cleanup_paths(self, reference: Path) -> list[Path]:
         return self.index_paths(reference)
 
     def prepare_index(self, runtime, reference: Path, *, sample: str) -> None:
         """Build with the existing index-stage resource and retry policy."""
+        root = staging_path(runtime, "bowtie_build")
+        if root:
+            stage = StageIO(root, reference.parent)
+            local = stage.input(reference, "out")
+            command = self.index_command(local, runtime.threads("bowtie_build"))
+            stage.run(runtime, "bowtie_build", sample, shlex.join(command),
+                      outputs=self.index_families(local))
+            return
         command = self.index_command(reference, runtime.threads("bowtie_build"))
         script = _require_commands((command[0],), engine=self.name) + "; exec " + shlex.join(command)
         runtime.run_shell("bowtie_build", script, sample=sample)
+
+    def align(self, runtime, reference: Path, reads: list[Path], bam: Path, *, sample: str) -> None:
+        threads = runtime.threads("alignment")
+        root = staging_path(runtime, "alignment")
+        if not root:
+            runtime.run_shell("alignment", self.bam_command(reference, reads, threads, bam), sample=sample)
+            return
+        stage = StageIO(root, bam.parent)
+        local_ref = stage.input(reference)
+        index = self.complete_index_paths(reference)
+        if not index:
+            raise RuntimeError(f"sample={sample} incomplete {self.name} index for {reference}")
+        for sidecar in index:
+            stage.input(sidecar)
+        local_reads = [stage.input(path, f"reads/{i}") for i, path in enumerate(reads)]
+        local_bam = Path("out") / bam.name
+        command = self.bam_command(local_ref, local_reads, threads, local_bam)
+        command += "\n" + shlex.join(["samtools", "quickcheck", str(local_bam)])
+        stage.run(runtime, "alignment", sample, command, outputs=[[local_bam]])
 
     def bam_command(self, reference: Path, reads: list[Path], threads: int, bam_file: Path) -> str:
         """Keep only mapped records, sort, and propagate any pipeline failure."""
@@ -136,11 +173,13 @@ class Bowtie2AlignmentEngine(AlignmentEngine):
             for suffix in ("1", "2", "3", "4", "rev.1", "rev.2")
         ]
 
-    def index_complete(self, reference: Path) -> bool:
+    def index_families(self, reference: Path) -> list[list[Path]]:
         paths = self.index_paths(reference)
-        return all(_nonempty(path) for path in paths[:6]) or all(_nonempty(path) for path in paths[6:])
+        return [paths[:6], paths[6:]]
 
     def prepare_index(self, runtime, reference: Path, *, sample: str) -> None:
+        if staging_path(runtime, "bowtie_build"):
+            return super().prepare_index(runtime, reference, sample=sample)
         # Preserve the existing Bowtie2 command/runner interface.
         try:
             runtime.run("bowtie_build", self.index_command(reference, runtime.threads("bowtie_build")), sample=sample)

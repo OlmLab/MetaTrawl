@@ -75,7 +75,7 @@ def test_real_v2_bundle_retains_catalog_codons_and_selection(tmp_path, v2_inputs
     with db.connect(path) as conn:
         db.configure_profile_storage(conn, mode=mode, min_cov=5 if mode == "allele-mask" else None)
         db.import_profile_bundle(conn, bundle, add_run_if_missing=True, cache_dir=v2_inputs[-1])
-        assert conn.execute("SELECT schema_version FROM database_metadata").fetchone() == (2,)
+        assert conn.execute("SELECT schema_version FROM database_metadata").fetchone() == (3,)
         got = conn.execute('SELECT gene_id, "dN", "dS", "dN_dS", "pN", "pS", "pN_pS" FROM gene_stats ORDER BY gene_id').pl()
         assert_frame_equal(got, expected.select(got.columns).sort("gene_id"))
         assert got["gene_id"].dtype == pl.UInt64

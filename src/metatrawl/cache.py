@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+import json
+import hashlib
 import gzip
 from pathlib import Path
 import shutil
@@ -15,10 +17,14 @@ from typing import Callable
 import polars as pl
 
 from metatrawl.logging import WorkflowLogger
+from metatrawl.gene_calling import GeneCallingEngine, ProdigalEngine, validate_gene_fasta
+from metatrawl.references import (
+    GenomeUnavailableError, NCBIAssemblyResolver, ReferenceResolver, ReplacementAvailable, Resolution,
+)
 
 
 Downloader = Callable[[str, Path], None]
-ProdigalRunner = Callable[[Path, Path], None]
+GeneCallerRunner = Callable[[Path, Path], None]
 CommandRunner = Callable[[list[str]], subprocess.CompletedProcess[str] | None]
 
 DATASETS_RETRY_DELAYS = (5.0, 20.0, 60.0)
@@ -35,10 +41,6 @@ DATASETS_PERMANENT_FAILURE_MARKERS = (
 )
 
 
-class GenomeUnavailableError(RuntimeError):
-    """NCBI does not provide a genome FASTA for the requested accession."""
-
-
 @dataclass(frozen=True)
 class PreparedReference:
     """Per-sample temporary reference files returned by the cache manager."""
@@ -46,6 +48,8 @@ class PreparedReference:
     reference_fasta: Path
     gene_fasta: Path
     stb_file: Path | None = None
+    resolutions: dict[str, Resolution] | None = None
+    callers: dict[str, dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -71,37 +75,56 @@ class MatrixRequirementSync:
 
 
 class GenomeCache:
-    """Single-process authoritative writer for genome/prodigal cache files."""
+    """Single-process authoritative writer for shared reference assets."""
 
     def __init__(
         self,
         cache_dir: Path,
         *,
         downloader: Downloader | None = None,
-        prodigal_runner: ProdigalRunner | None = None,
+        resolver: ReferenceResolver | None = None,
+        prodigal_runner: GeneCallerRunner | None = None,
         logger: WorkflowLogger | None = None,
         download_workers: int = 4,
         prodigal_workers: int = 1,
+        engine: GeneCallingEngine | None = None,
+        caller_runner: GeneCallerRunner | None = None,
+        resolutions: dict[str, Resolution] | None = None,
+        allow_changes: bool = False,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.genomes_dir = self.cache_dir / "genomes"
-        self.genes_dir = self.cache_dir / "genes"
+        self.engine = engine or ProdigalEngine()
+        self.resolutions = dict(resolutions or {})
+        self.allow_changes = allow_changes
+        self._unavailable: dict[str, str] = {}
+        contract = json.dumps(self.engine.scientific_contract(), sort_keys=True).encode()
+        key = f"{self.engine.name}-{hashlib.sha256(contract).hexdigest()[:16]}"
+        # Preserve the existing namespace for the unchanged single-mode Prodigal contract.
+        root = self.cache_dir if type(self.engine) is ProdigalEngine else self.cache_dir / "annotations" / key
+        self.genes_dir = root / "genes"
         self.beds_dir = self.cache_dir / "beds"
         self.stb_dir = self.cache_dir / "stb"
-        self.gene_ranges_dir = self.cache_dir / "gene_ranges"
+        self.gene_ranges_dir = root / "gene_ranges"
         self.genomes_dir.mkdir(parents=True, exist_ok=True)
         self.genes_dir.mkdir(parents=True, exist_ok=True)
         self.beds_dir.mkdir(parents=True, exist_ok=True)
         self.stb_dir.mkdir(parents=True, exist_ok=True)
         self.gene_ranges_dir.mkdir(parents=True, exist_ok=True)
-        self.downloader = downloader or download_genome_with_datasets
-        self.prodigal_runner = prodigal_runner or run_prodigal_gene_fasta
+        if resolver and downloader:
+            raise ValueError("Supply a resolver or downloader, not both.")
+        self.resolver = resolver or NCBIAssemblyResolver(download_genome_with_datasets)
+        self.downloader = downloader or self.resolver.fetch
+        self._verified: set[str] = set()
+        self.caller_runner = caller_runner or prodigal_runner or (
+            lambda genome, output: run_gene_caller(genome, output, engine=self.engine)
+        )
         self.logger = logger or WorkflowLogger()
         if download_workers < 1 or prodigal_workers < 1:
             raise ValueError("Cache worker counts must be positive integers.")
         self._executor = ThreadPoolExecutor(max_workers=download_workers)
         self._lock = threading.Lock()
-        self._prodigal_limit = threading.BoundedSemaphore(prodigal_workers)
+        self._caller_limit = threading.BoundedSemaphore(prodigal_workers)
         self._in_flight: dict[str, Future[tuple[Path, Path]]] = {}
 
     def prepare_accession(self, accession: str) -> tuple[Path, Path]:
@@ -109,26 +132,71 @@ class GenomeCache:
         accession = accession.strip()
         if not accession:
             raise ValueError("Empty accession requested from genome cache.")
+        requested = accession
+        visited = set()
+        while accession not in visited:
+            visited.add(accession)
+            with self._lock:
+                previous = self.resolutions.get(accession)
+            if previous and previous.effective != accession:
+                accession = previous.effective
+                continue
+            try:
+                result = self._prepare_exact(accession)
+            except ReplacementAvailable as replacement:
+                resolution = replacement.resolution
+                if previous and not self.allow_changes:
+                    raise ValueError(f"Reference changed: {accession} -> {resolution.effective}. "
+                                     "Use --allow-incompatible-profiles to acknowledge the replacement.")
+                with self._lock:
+                    self.resolutions[accession] = resolution
+                self.logger.emit(step="cache", status="accession-replaced", accession=accession,
+                                 resolved=resolution.effective, reason=resolution.reason)
+                # Follow aliases outside the executor even with only one download worker.
+                accession = resolution.effective
+                continue
+            with self._lock:
+                self.resolutions.setdefault(accession, Resolution(accession, "exact"))
+                if requested != accession and self.resolutions[requested].effective != accession:
+                    self.resolutions[requested] = Resolution(accession, "replaced")
+            return result
+        raise RuntimeError(f"Reference resolution cycle for {requested}")
+
+    def _prepare_exact(self, accession: str) -> tuple[Path, Path]:
+        if _safe_name(accession) != accession or accession in (".", ".."):
+            raise ValueError(f"Unsafe reference ID: {accession!r}")
         genome_fasta = self.genome_fasta_path(accession)
         gene_fasta = self.gene_fasta_path(accession)
         bed_file = self.bed_file_path(accession)
         stb_file = self.stb_file_path(accession)
         gene_range_table = self.gene_range_table_path(accession)
-        if genome_fasta.exists() and gene_fasta.exists() and bed_file.exists() and stb_file.exists() and gene_range_table.exists():
+        if accession in self._verified and all(p.is_file() for p in (
+                genome_fasta, gene_fasta, bed_file, stb_file, gene_range_table)):
             self.logger.emit(accession=accession, step="cache", status="cached")
             return genome_fasta, gene_fasta
         with self._lock:
+            if accession in self._unavailable:
+                raise GenomeUnavailableError(self._unavailable[accession])
             future = self._in_flight.get(accession)
             if future is None:
                 self.logger.emit(accession=accession, step="cache", status="queued")
                 future = self._executor.submit(self._prepare_accession_uncached, accession)
                 self._in_flight[accession] = future
         try:
-            return future.result()
+            result = future.result()
+            with self._lock:
+                self._verified.add(accession)
+            return result
+        except GenomeUnavailableError as exc:
+            if exc.permanent:
+                with self._lock:
+                    self._unavailable[accession] = str(exc)
+            raise
         finally:
             if future.done():
                 with self._lock:
-                    self._in_flight.pop(accession, None)
+                    if self._in_flight.get(accession) is future:
+                        self._in_flight.pop(accession, None)
 
     def prepare_reference(self, *, accessions: list[str], output_dir: Path, sample: str | None = None) -> PreparedReference:
         """Build per-sample concatenated genome and gene FASTA files."""
@@ -139,6 +207,8 @@ class GenomeCache:
         output_dir.mkdir(parents=True, exist_ok=True)
         self.logger.emit(sample=sample, step="cache", status="start", accessions=len(clean_accessions))
         prepared: list[tuple[str, Path, Path]] = []
+        resolved = {}
+        callers = {}
         unavailable: list[str] = []
         for accession in clean_accessions:
             try:
@@ -153,7 +223,12 @@ class GenomeCache:
                     error=exc,
                 )
                 continue
-            prepared.append((accession, genome_fasta, gene_fasta))
+            effective = genome_fasta.stem
+            resolved[accession] = self.resolutions[accession]
+            if effective not in callers:
+                prepared.append((effective, genome_fasta, gene_fasta))
+                meta = gene_fasta.with_suffix(".json")
+                callers[effective] = json.loads(meta.read_text()) if meta.exists() else {"version": "unknown"}
         if not prepared:
             raise GenomeUnavailableError(
                 "None of the requested accessions produced a usable genome FASTA: "
@@ -172,7 +247,7 @@ class GenomeCache:
             accessions=len(prepared),
             unavailable=len(unavailable),
         )
-        return PreparedReference(reference_fasta=reference_fasta, gene_fasta=gene_fasta, stb_file=stb_file)
+        return PreparedReference(reference_fasta, gene_fasta, stb_file, resolved, callers)
 
     def genome_fasta_path(self, accession: str) -> Path:
         return self.genomes_dir / f"{_safe_name(accession)}.fna"
@@ -201,13 +276,26 @@ class GenomeCache:
             self.downloader(accession, tmp_genome)
             _atomic_publish(tmp_genome, genome_fasta)
             self.logger.emit(accession=accession, step="download", status="done", file=genome_fasta)
+        else:
+            self.resolver.validate_cached(accession, genome_fasta)
+        if gene_fasta.exists() and self.engine.require_genetic_code:
+            validate_gene_fasta(gene_fasta, require_code=True)
         if not gene_fasta.exists():
-            self.logger.emit(accession=accession, step="prodigal", status="start")
+            self.logger.emit(accession=accession, step="gene-calling", engine=self.engine.name, status="start")
             tmp_gene = gene_fasta.with_suffix(".tmp.fna")
-            with self._prodigal_limit:
-                self.prodigal_runner(genome_fasta, tmp_gene)
+            with self._caller_limit:
+                self.caller_runner(genome_fasta, tmp_gene)
+            self.engine.normalize_output(tmp_gene)
+            validate_gene_fasta(tmp_gene, require_code=self.engine.require_genetic_code)
+            version_file = tmp_gene.with_suffix(".version")
+            version = version_file.read_text().strip()[:256] if version_file.exists() else "unknown"
+            version_file.unlink(missing_ok=True)
+            meta = tmp_gene.with_suffix(".json")
+            meta.write_text(json.dumps({"version": version, "contract": self.engine.scientific_contract()}))
+            meta.replace(gene_fasta.with_suffix(".json"))
             _atomic_publish(tmp_gene, gene_fasta)
-            self.logger.emit(accession=accession, step="prodigal", status="done", file=gene_fasta)
+            gene_range_table.unlink(missing_ok=True)
+            self.logger.emit(accession=accession, step="gene-calling", status="done", file=gene_fasta)
         if not bed_file.exists():
             self.logger.emit(accession=accession, step="bed", status="start")
             _write_bed_file([genome_fasta], bed_file, max_interval=500_000)
@@ -226,6 +314,7 @@ class GenomeCache:
 def sync_matrix_requirement_files(
     *,
     cache_dir: Path,
+    engine: GeneCallingEngine | None = None,
     accessions: list[str] | None = None,
     genome: str | None = None,
     max_bed_interval: int = 500_000,
@@ -236,8 +325,10 @@ def sync_matrix_requirement_files(
     if max_bed_interval <= 0:
         raise ValueError("max_bed_interval must be greater than zero")
 
-    manager = GenomeCache(cache_dir)
+    manager = GenomeCache(cache_dir, engine=engine)
     cached = _cached_genome_accessions(manager.genomes_dir)
+    if (manager.cache_dir / "annotations").is_dir():
+        cached = [name for name in cached if manager.gene_fasta_path(name).is_file()]
     selected = _dedupe([genome]) if genome is not None else (_dedupe(accessions) if accessions is not None else cached)
     if not selected:
         raise ValueError(f"No genome FASTA files found in: {manager.genomes_dir}")
@@ -298,7 +389,7 @@ def build_matrix_reference_files(
     genome_files = {
         path.name.removesuffix(".fna"): path
         for path in sorted(genome_dir.glob("*.fna"))
-        if not path.name.endswith(".genes.fna")
+        if not path.name.endswith((".genes.fna", ".tmp.fna"))
     }
     gene_files = {
         path.name.removesuffix(".genes.fna"): path
@@ -366,6 +457,7 @@ def download_genome_with_datasets(
     *,
     retry_delays: tuple[float, ...] = DATASETS_RETRY_DELAYS,
     command_runner: CommandRunner | None = None,
+    revision_lookup: Callable[[str], Resolution | None] | None = None,
 ) -> None:
     """Download a genome FASTA, retrying transient NCBI or network failures."""
     output_fasta.parent.mkdir(parents=True, exist_ok=True)
@@ -373,6 +465,22 @@ def download_genome_with_datasets(
     tmp_dir = output_fasta.parent / f"{output_fasta.stem}.datasets"
     attempts = len(retry_delays) + 1
     last_error = ""
+
+    revision = None
+
+    def check_revision():
+        nonlocal revision
+        if revision_lookup is None:
+            return
+        if revision is None:
+            revision = revision_lookup(accession)
+        if revision is None:
+            raise GenomeUnavailableError(f"No assembly record for {accession}")
+        if revision.effective != accession:
+            raise ReplacementAvailable(revision)
+        if revision.reason.lower() in {"suppressed", "withdrawn", "replaced"}:
+            raise GenomeUnavailableError(f"Assembly {accession} is {revision.reason} without replacement")
+
     for attempt in range(1, attempts + 1):
         _remove_datasets_download_artifacts(archive, tmp_dir)
         if output_fasta.exists():
@@ -399,25 +507,16 @@ def download_genome_with_datasets(
                 "is corrupted, or is not a real executable. Reinstall the NCBI Datasets CLI binary for "
                 "your platform and confirm `datasets --version` works."
             ) from exc
-        except subprocess.CalledProcessError as exc:
-            last_error = _subprocess_detail(exc)
-            if _is_permanent_datasets_failure(last_error):
-                _remove_datasets_download_artifacts(archive, tmp_dir)
-                raise GenomeUnavailableError(
-                    f"NCBI Datasets cannot provide accession {accession}: {last_error}"
-                ) from exc
-            if attempt < attempts:
-                time.sleep(retry_delays[attempt - 1])
-                continue
+        except (subprocess.CalledProcessError, RuntimeError) as exc:
+            last_error = _subprocess_detail(exc) if isinstance(exc, subprocess.CalledProcessError) else str(exc)
             _remove_datasets_download_artifacts(archive, tmp_dir)
-            raise RuntimeError(
-                f"NCBI Datasets download failed for accession {accession} after {attempts} attempts. "
-                f"Last error: {last_error or 'unknown transient failure'}"
-            ) from exc
-        except RuntimeError as exc:
-            last_error = str(exc)
             if _is_permanent_datasets_failure(last_error):
-                raise GenomeUnavailableError(f"NCBI Datasets cannot provide accession {accession}: {last_error}") from exc
+                try:
+                    check_revision()
+                except (OSError, ValueError) as lookup_error:
+                    last_error = str(lookup_error)
+                else:
+                    raise GenomeUnavailableError(f"NCBI Datasets cannot provide accession {accession}: {last_error}") from exc
             if attempt < attempts:
                 time.sleep(retry_delays[attempt - 1])
                 continue
@@ -431,12 +530,16 @@ def download_genome_with_datasets(
             shutil.unpack_archive(str(archive), str(tmp_dir))
             fasta_files = sorted(tmp_dir.rglob("*.fna"))
             compressed_fasta_files = sorted(tmp_dir.rglob("*.fna.gz"))
+            if revision_lookup is not None:
+                fasta_files = [p for p in fasta_files if p.parent.name == accession]
+                compressed_fasta_files = [p for p in compressed_fasta_files if p.parent.name == accession]
             if fasta_files:
                 shutil.copy2(fasta_files[0], output_fasta)
             elif compressed_fasta_files:
                 with gzip.open(compressed_fasta_files[0], "rb") as source, output_fasta.open("wb") as destination:
                     shutil.copyfileobj(source, destination)
             else:
+                check_revision()
                 detail = _command_output(result)
                 if _is_permanent_datasets_failure(detail):
                     raise GenomeUnavailableError(
@@ -444,7 +547,7 @@ def download_genome_with_datasets(
                         f"{detail or 'assembly unavailable'}"
                     )
                 raise ValueError("downloaded archive contained no genome FASTA")
-        except GenomeUnavailableError:
+        except (GenomeUnavailableError, ReplacementAvailable):
             _remove_datasets_download_artifacts(archive, tmp_dir)
             raise
         except (OSError, shutil.ReadError, ValueError) as exc:
@@ -455,7 +558,7 @@ def download_genome_with_datasets(
             _remove_datasets_download_artifacts(archive, tmp_dir)
             raise GenomeUnavailableError(
                 f"NCBI Datasets produced no usable FASTA for accession {accession} "
-                f"after {attempts} attempts; skipping this accession. Last error: {last_error}"
+                f"after {attempts} attempts; skipping this accession. Last error: {last_error}", permanent=False
             ) from exc
         else:
             _remove_datasets_download_artifacts(archive, tmp_dir)
@@ -489,16 +592,19 @@ def _is_permanent_datasets_failure(detail: str) -> bool:
     return any(marker in normalized for marker in DATASETS_PERMANENT_FAILURE_MARKERS)
 
 
-def run_prodigal_gene_fasta(
+def run_gene_caller(
     genome_fasta: Path,
     output_gene_fasta: Path,
     *,
     retry_delays: tuple[float, ...] = PRODIGAL_RETRY_DELAYS,
+    engine: GeneCallingEngine | None = None,
+    threads: int = 1,
     command_runner: CommandRunner | None = None,
 ) -> None:
     """Annotate one assembled genome, retrying transient process crashes."""
     output_gene_fasta.parent.mkdir(parents=True, exist_ok=True)
-    command = ["prodigal", "-i", str(genome_fasta), "-d", str(output_gene_fasta), "-p", "single", "-q"]
+    engine = engine or ProdigalEngine()
+    command = engine.command(genome_fasta, output_gene_fasta, threads)
     attempts = len(retry_delays) + 1
     for attempt in range(1, attempts + 1):
         if output_gene_fasta.exists():
@@ -518,7 +624,7 @@ def run_prodigal_gene_fasta(
             detail = _subprocess_detail(exc)
             signal_detail = f" signal={-exc.returncode}" if exc.returncode < 0 else ""
             raise RuntimeError(
-                f"Prodigal failed for {genome_fasta} after {attempts} attempts;"
+                f"{engine.name} failed for {genome_fasta} after {attempts} attempts;"
                 f"{signal_detail} last_error={detail}"
             ) from exc
         except RuntimeError:
@@ -526,6 +632,10 @@ def run_prodigal_gene_fasta(
                 time.sleep(retry_delays[attempt - 1])
                 continue
             raise
+
+
+# Keep the public single-genome Prodigal helper for existing callers.
+run_prodigal_gene_fasta = run_gene_caller
 
 
 def _concatenate_fastas(inputs: list[Path], output: Path) -> None:

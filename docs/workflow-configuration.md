@@ -41,9 +41,14 @@ sample reference after publication. Published profile files are deleted only
 after their DuckDB transaction commits.
 
 The configurable stages are `sra_download`, `sylph`, `genome_download`,
-`prodigal`, `prepare_profile`, `bowtie_build`, `alignment`, `profile`,
+`gene_calling`, `prepare_profile`, `bowtie_build`, `alignment`, `profile`,
 `matrix_build`, `matrix_compare`, and `genome_view`. Without
 `--workflow-config`, `--threads` controls the profiling workflow.
+
+The caller defaults to the [project scope](scopes.md). Override it with
+`[profile].gene_calling_engine` or `--gene-calling-engine` (CLI wins).
+Use either `[stages.gene_calling]` or the legacy `[stages.prodigal]`, not both.
+Both names configure the **selected** caller, including on Slurm.
 
 The same file configures ZipStrain `profile-single` under
 `[profile]`: `backend`, `alignment_engine`, `min_mapq`, `min_baseq`, `min_freq`, `min_read_ani`, and
@@ -63,6 +68,51 @@ threshold stored in the HDF5 file. `matrix sync-build` can use
 `sync-genome-views` uses `[stages.genome_view]` per genome. Explicit CLI values
 override matching TOML values.
 
+## Node-local staging
+
+Staging is off by default. For example, to keep index construction and sorting
+off shared storage, add these settings to the corresponding tables in your
+workflow file. Keep `--scratch-dir`, `--cache-dir`, and `--output-dir` on shared
+storage so the coordinator and subsequent jobs can see them.
+
+```toml
+[node_local]
+path = "${SLURM_TMPDIR}"
+
+[stages.bowtie_build]
+execution = "slurm"
+node_local = true
+
+[stages.alignment]
+execution = "slurm"
+node_local = true
+node_local_path = "/local/scratch/$USER"
+```
+
+`node_local_path` overrides the global path for that stage. The default root is
+`/tmp`. Use an existing writable directory. Simple `$VAR` and `${VAR}` references
+expand in the executing job, after the stage environment is applied. This
+works for local execution too. Missing or empty variables fail the job; no
+shell expressions, space checks, or fallback directories are used. Size the
+job yourself, especially when the directory is RAM-backed.
+
+| Stage | What runs in the private workspace | What returns to shared scratch |
+| --- | --- | --- |
+| `sra_download` | `prefetch` and `fasterq-dump` in one job, reusing a shared archive if present | FASTQs only |
+| `sylph` | Selected FASTQs; the sketch stays shared | Sylph table |
+| `bowtie_build` | Reference and Bowtie2 or BWA-MEM3 index construction | One complete index set |
+| `alignment` | Reference, index, FASTQs including orphans, alignment and sort files | Checked BAM |
+| `profile` | BAM, profiling assets and ZipStrain intermediate files | Profile, genome and gene stats, plus codon counts when requested |
+
+Registered local reads still bypass SRA download. Index construction and
+alignment remain separate jobs. Staging does not change the profiling contract.
+
+Each attempt uses a unique directory below the chosen root. The job copies
+finished outputs to a temporary directory on the destination filesystem, then
+renames each file into place. Only job-owned temporary directories are removed
+on success, failure, or handled cancellation. `SIGKILL` and node loss can
+prevent cleanup. Prefer a scheduler-managed job directory when available.
+
 ## Complete TOML template
 
 This copy-ready template configures every pipeline stage. Only alignment uses
@@ -73,7 +123,11 @@ Slurm in this example; all other stages run locally. Change a stage's
 # Maximum number of samples progressing through the workflow concurrently.
 sample_workers = 12
 
+[node_local]
+path = "/tmp" # Or "${SLURM_TMPDIR}" when supplied by the cluster.
+
 [stages.sra_download]
+node_local = false
 workers = 6
 threads = 4
 execution = "local" # "local" or "slurm"
@@ -81,6 +135,7 @@ retries = 2
 retry_delay_seconds = 60
 
 [stages.sylph]
+node_local = false
 workers = 6
 threads = 2
 execution = "local"
@@ -94,7 +149,7 @@ execution = "local"
 retries = 2
 retry_delay_seconds = 60
 
-[stages.prodigal]
+[stages.gene_calling]
 workers = 2
 threads = 1
 execution = "local"
@@ -109,6 +164,7 @@ retries = 1
 retry_delay_seconds = 30
 
 [stages.bowtie_build]
+node_local = false
 workers = 1
 threads = 12
 execution = "local"
@@ -116,6 +172,8 @@ retries = 1
 retry_delay_seconds = 60
 
 [stages.alignment]
+node_local = false
+# node_local_path = "/local/scratch/$USER"
 workers = 2
 threads = 16
 execution = "slurm"
@@ -131,6 +189,7 @@ partition = "compute"
 account = "project-name"
 
 [stages.profile]
+node_local = false
 workers = 2
 threads = 8
 execution = "local"
@@ -371,4 +430,4 @@ the imported output. Gene queries retain the UInt64 gene ID, gene name,
 scaffold coordinates, gene length, reference ANI, and selection fields.
 Gene annotations live in a shared catalog, not in every position row.
 Schema-v1 databases remain readable but are not writable with MetaTrawl 2.
-See [Schema v2](schema-v2.md) before upgrading an existing project.
+See [Schema v3](scopes.md) before upgrading an existing project.

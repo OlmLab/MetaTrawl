@@ -116,7 +116,7 @@ def test_null_model_config_and_provenance(tmp_path, extension):
 def test_null_model_defaults_preserve_old_contract_fingerprint():
     config = ProfileConfig()
     historical_profile = asdict(config)
-    for key in ("backend", "alignment_engine", "null_model"):
+    for key in ("backend", "alignment_engine", "gene_calling_engine", "null_model"):
         historical_profile.pop(key)
     contract = provenance.profiling_contract(config)
     assert contract["profile"] == historical_profile

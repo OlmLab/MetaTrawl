@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import click
+import duckdb
 from rich.console import Console
 from rich.table import Table
 
@@ -25,6 +26,8 @@ from metatrawl import viewer
 from metatrawl import workflows
 from metatrawl.config import MATRIX_COMPARE_KERNEL_CHOICES, WorkflowConfig, load_workflow_config, normalize_profile_backend
 from metatrawl.alignment import get_alignment_engine
+from metatrawl.gene_calling import get_gene_calling_engine
+from metatrawl.references import LocalReferenceResolver
 from metatrawl.execution import WorkflowRuntime
 from metatrawl.logging import WorkflowLogger
 
@@ -44,6 +47,7 @@ def cli() -> None:
 
 
 @cli.command("init")
+@click.option("--scope", type=click.Choice(provenance.SCOPES), help="Immutable project scope (default: prokaryotic).")
 @click.option("--db", "db_file", required=True, type=click.Path(path_type=Path), help="MetaTrawl DuckDB registry.")
 @click.option(
     "--profile-storage",
@@ -59,12 +63,14 @@ def cli() -> None:
 )
 def init(
     db_file: Path,
+    scope: str | None,
     profile_storage: str | None,
     profile_min_cov: int | None,
 ) -> None:
     """Initialize a MetaTrawl project database."""
     try:
-        with registry.connect(db_file) as conn:
+        with registry.connect(db_file, scope=scope) as conn:
+            scope = provenance.database_scope(conn)
             if profile_storage is not None:
                 storage = registry.configure_profile_storage(
                     conn,
@@ -88,7 +94,7 @@ def init(
     threshold = storage.min_cov if storage.min_cov is not None else "NA"
     click.echo(
         f"initialized={db_file} profile_storage={storage.mode} "
-        f"profile_min_cov={threshold}"
+        f"profile_min_cov={threshold} scope={scope}"
     )
 
 
@@ -363,18 +369,50 @@ def profiles_compact_database(
 
 @cli.group("cache")
 def cache_group() -> None:
-    """Prepare shared genome/prodigal cache entries."""
+    """Prepare shared genome and annotation cache entries."""
+
+
+def _cache_scope_options(command):
+    command = click.option("--gene-calling-engine", help="Override the default caller for this scope.")(command)
+    return click.option("--db", "db_file", type=click.Path(exists=True, path_type=Path),
+                        help="Project defining the scope (default: prokaryotic).")(command)
+
+
+def _selected_caller(db_file, gene_calling_engine):
+    scope = "prokaryotic"
+    if db_file:
+        with registry.connect_read_only(db_file) as conn:
+            scope = provenance.database_scope(conn)
+    try:
+        return get_gene_calling_engine(scope, gene_calling_engine)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _cache_manager(cache_dir, db_file, gene_calling_engine, reference_dir):
+    engine = _selected_caller(db_file, gene_calling_engine)
+    bindings = {}
+    if db_file:
+        with registry.connect_read_only(db_file) as conn:
+            if provenance.table_exists(conn, "reference_resolutions"):
+                bindings = provenance.load_resolutions(conn)
+    resolver = LocalReferenceResolver(reference_dir) if reference_dir else None
+    return cache.GenomeCache(cache_dir, engine=engine, resolutions=bindings,
+                             resolver=resolver)
 
 
 @cache_group.command("prepare")
+@_cache_scope_options
+@click.option("--reference-dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--cache-dir", required=True, type=click.Path(path_type=Path), help="Shared genome cache directory.")
 @click.option("--accessions", "accessions_file", required=True, type=click.Path(path_type=Path), help="Accessions text/CSV file.")
 @click.option("--output-dir", required=True, type=click.Path(path_type=Path), help="Directory for temporary concatenated FASTAs.")
-def cache_prepare(cache_dir: Path, accessions_file: Path, output_dir: Path) -> None:
+def cache_prepare(cache_dir: Path, accessions_file: Path, output_dir: Path, db_file, gene_calling_engine, reference_dir) -> None:
     """Prepare temporary concatenated genome/gene FASTAs for one sample."""
     logger = WorkflowLogger()
     accessions = cache.read_accessions_file(accessions_file)
-    prepared = cache.prepare_cache_reference(cache_dir=cache_dir, accessions=accessions, output_dir=output_dir, logger=logger)
+    manager = _cache_manager(cache_dir, db_file, gene_calling_engine, reference_dir)
+    prepared = manager.prepare_reference(accessions=accessions, output_dir=output_dir)
     click.echo(json.dumps({"reference_fasta": str(prepared.reference_fasta), "gene_fasta": str(prepared.gene_fasta)}))
 
 
@@ -420,11 +458,14 @@ def cache_build_matrix_files(
 
 
 @cache_group.command("sync-matrix-files")
+@_cache_scope_options
 @click.option("--cache-dir", required=True, type=click.Path(path_type=Path), help="MetaTrawl cache directory containing genomes/ and genes/.")
 @click.option("--output-dir", type=click.Path(path_type=Path), help="Optional legacy directory for unified matrix reference files.")
 @click.option("--genome", help="Build files for one genome accession.")
 @click.option("--accessions", "accessions_file", type=click.Path(path_type=Path), help="Optional accession list; defaults to every cached genome.")
 def cache_sync_matrix_files(
+    db_file: Path | None,
+    gene_calling_engine: str | None,
     cache_dir: Path,
     output_dir: Path,
     genome: str | None,
@@ -438,16 +479,16 @@ def cache_sync_matrix_files(
     try:
         synced = cache.sync_matrix_requirement_files(
             cache_dir=cache_dir,
+            engine=_selected_caller(db_file, gene_calling_engine),
             accessions=accessions,
             genome=genome,
         )
         legacy_files = (
             cache.build_matrix_reference_files(
                 genome_dir=cache_dir / "genomes",
-                gene_dir=cache_dir / "genes",
+                gene_dir=synced.gene_range_dir.parent / "genes",
                 output_dir=output_dir,
-                accessions=accessions,
-                genome=genome,
+                accessions=list(synced.accessions),
             )
             if output_dir is not None
             else None
@@ -470,13 +511,15 @@ def cache_sync_matrix_files(
 
 
 @cache_group.command("serve")
+@_cache_scope_options
+@click.option("--reference-dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--cache-dir", required=True, type=click.Path(path_type=Path), help="Shared genome cache directory.")
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8765, show_default=True, type=int)
-def cache_serve(cache_dir: Path, host: str, port: int) -> None:
+def cache_serve(cache_dir: Path, host: str, port: int, db_file, gene_calling_engine, reference_dir) -> None:
     """Serve cache prepare requests over a small local HTTP API."""
     logger = WorkflowLogger()
-    manager = cache.GenomeCache(cache_dir, logger=logger)
+    manager = _cache_manager(cache_dir, db_file, gene_calling_engine, reference_dir)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
@@ -550,6 +593,9 @@ def _override_selection(config, collect_codons, allele_integration):
 
 
 @cli.command("profile-sra")
+@click.option("--gene-calling-engine", help="Override the scope's gene caller or use an installed adapter.")
+@click.option("--reference-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
+              help="Resolve selected references from a directory of .fa/.fasta/.fna files (optionally gzipped).")
 @_null_model_cli_options
 @_selection_cli_options
 @click.option("--alignment-engine", default=None, help="Alignment engine: bowtie2 (default), bwa-mem3, or an installed adapter. Overrides [profile].alignment_engine.")
@@ -568,6 +614,8 @@ def _override_selection(config, collect_codons, allele_integration):
 @click.option("--threads", type=int, default=8, show_default=True)
 @click.option("--workflow-config", type=click.Path(path_type=Path), help="TOML/JSON stage concurrency and execution policy.")
 def profile_sra(
+    gene_calling_engine: str | None,
+    reference_dir: Path | None,
     db_file: Path,
     remaining_csv: Path,
     cache_dir: Path,
@@ -614,25 +662,35 @@ def profile_sra(
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-    workflows.profile_sra_runs(
-        run_ids=run_ids,
-        db_file=db_file,
-        cache_dir=cache_dir,
-        scratch_dir=scratch_dir,
-        sylph_db=sylph_db,
-        output_dir=output_dir,
-        accessions_dir=accessions_dir,
-        reference_genome=reference_genome,
-        reference_genome_genes=reference_genome_genes,
-        reference_stb=reference_stb,
-        threads=threads,
-        workflow_config=execution_config,
-        allow_incompatible_profiles=allow_incompatible_profiles,
-        logger=WorkflowLogger(),
-    )
+    if gene_calling_engine:
+        execution_config = replace(execution_config, profile=replace(
+            execution_config.profile, gene_calling_engine=gene_calling_engine))
+    try:
+        workflows.profile_sra_runs(
+            reference_dir=reference_dir,
+            run_ids=run_ids,
+            db_file=db_file,
+            cache_dir=cache_dir,
+            scratch_dir=scratch_dir,
+            sylph_db=sylph_db,
+            output_dir=output_dir,
+            accessions_dir=accessions_dir,
+            reference_genome=reference_genome,
+            reference_genome_genes=reference_genome_genes,
+            reference_stb=reference_stb,
+            threads=threads,
+            workflow_config=execution_config,
+            allow_incompatible_profiles=allow_incompatible_profiles,
+            logger=WorkflowLogger(),
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.command("sync-profile")
+@click.option("--gene-calling-engine", help="Override the scope's gene caller or use an installed adapter.")
+@click.option("--reference-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
+              help="Resolve selected references from a directory of .fa/.fasta/.fna files (optionally gzipped).")
 @_null_model_cli_options
 @_selection_cli_options
 @click.option("--alignment-engine", default=None, help="Alignment engine: bowtie2 (default), bwa-mem3, or an installed adapter. Overrides [profile].alignment_engine.")
@@ -644,7 +702,7 @@ def profile_sra(
 @click.option("--output-dir", required=True, type=click.Path(path_type=Path), help="Directory where profile outputs are written.")
 @click.option("--sylph-db", type=click.Path(path_type=Path), help="Sylph database used to select genomes from reads.")
 @click.option("--accessions-dir", type=click.Path(path_type=Path), help="Manual override directory with per-run accession files.")
-@click.option("--reference-genome", type=click.Path(path_type=Path), help="Fixed reference FASTA; skips Sylph, genome downloading, and Prodigal.")
+@click.option("--reference-genome", type=click.Path(path_type=Path), help="Fixed reference FASTA; skips Sylph, genome downloading, and gene calling.")
 @click.option("--reference-genome-genes", type=click.Path(path_type=Path), help="Prodigal-compatible gene nucleotide FASTA for the fixed reference.")
 @click.option("--reference-stb", type=click.Path(path_type=Path), help="Scaffold-to-genome table for the fixed reference.")
 @click.option("--threads", type=int, default=8, show_default=True)
@@ -652,6 +710,8 @@ def profile_sra(
 @click.option("--skip-dependency-check", is_flag=True, help="Do not preflight external tools before syncing.")
 @click.option("--keep-profile-outputs", is_flag=True, help="Keep imported profile/stat/Sylph files on disk for debugging.")
 def sync_profile(
+    gene_calling_engine: str | None,
+    reference_dir: Path | None,
     db_file: Path,
     cache_dir: Path,
     scratch_dir: Path,
@@ -695,7 +755,11 @@ def sync_profile(
                 execution_config,
                 profile=replace(execution_config.profile, alignment_engine=get_alignment_engine(alignment_engine).name),
             )
+        if gene_calling_engine:
+            execution_config = replace(execution_config, profile=replace(
+                execution_config.profile, gene_calling_engine=gene_calling_engine))
         summary = workflows.sync_remaining_profiles(
+            reference_dir=reference_dir,
             db_file=db_file,
             cache_dir=cache_dir,
             scratch_dir=scratch_dir,
@@ -1847,20 +1911,31 @@ def status(db_file: Path) -> None:
     """Show high-level registry counts."""
     with registry.connect_read_only(db_file) as conn:
         counts = registry.registry_status(conn)
+        click.echo(f"scope={provenance.database_scope(conn) or 'unknown'}")
     for key, value in counts.items():
         click.echo(f"{key}={value}")
 
 
+def _checks(db_file, gene_calling_engine):
+    if not db_file and not gene_calling_engine:
+        return healthcheck.collect_checks()
+    engine = _selected_caller(db_file, gene_calling_engine)
+    tools = tuple(t for t in healthcheck.REQUIRED_EXECUTABLES if t != "prodigal")
+    return healthcheck.collect_checks(executables=tools + engine.required_executables())
+
+
 @cli.command("test")
-def test() -> None:
+@_cache_scope_options
+def test(db_file, gene_calling_engine) -> None:
     """Report installed tools and Python packages used by MetaTrawl workflows."""
-    healthcheck.render_checks(healthcheck.collect_checks(), console=Console())
+    healthcheck.render_checks(_checks(db_file, gene_calling_engine), console=Console())
 
 
 @cli.command("check")
-def check() -> None:
+@_cache_scope_options
+def check(db_file, gene_calling_engine) -> None:
     """Fail unless all dependencies needed by MetaTrawl are available."""
-    checks = healthcheck.collect_checks()
+    checks = _checks(db_file, gene_calling_engine)
     healthcheck.render_checks(checks, console=Console())
     try:
         healthcheck.assert_dependencies(checks)
@@ -1978,6 +2053,18 @@ def database_group() -> None:
     """Inspect schema versions, profiling contracts, and provenance history."""
 
 
+cli.add_command(database_group, "db")
+
+
+@database_group.command("migrate")
+@click.option("--db", "db_file", required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def database_migrate(db_file: Path) -> None:
+    """Upgrade v2 metadata in place. Older MetaTrawl writers cannot use schema v3."""
+    with duckdb.connect(str(db_file)) as conn:
+        changed = provenance.migrate_v2(conn)
+        click.echo(f"schema_version=3 scope={provenance.database_scope(conn)} migrated={changed}")
+
+
 @database_group.command("info")
 @click.option("--db", "db_file", required=True, type=click.Path(exists=True, path_type=Path))
 def database_info(db_file: Path) -> None:
@@ -1990,11 +2077,16 @@ def database_info(db_file: Path) -> None:
 
 
 @database_group.command("contract-template")
+@click.option("--db", "db_file", type=click.Path(exists=True, path_type=Path))
 @click.option("--workflow-config", type=click.Path(exists=True, path_type=Path))
-def database_contract_template(workflow_config: Path | None) -> None:
+def database_contract_template(workflow_config: Path | None, db_file: Path | None) -> None:
     """Print effective settings for this installation, not inferred historical settings."""
     config = load_workflow_config(workflow_config, threads=1, sample_count=1)
-    click.echo(json.dumps(provenance.profiling_contract(config.profile), indent=2, sort_keys=True))
+    scope = "prokaryotic"
+    if db_file:
+        with registry.connect_read_only(db_file) as conn:
+            scope = provenance.database_scope(conn)
+    click.echo(json.dumps(provenance.profiling_contract(config.profile, scope=scope), indent=2, sort_keys=True))
 
 
 @database_group.command("history")

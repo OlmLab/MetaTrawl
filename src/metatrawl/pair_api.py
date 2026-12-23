@@ -86,7 +86,13 @@ class PairView:
         if len(set(generations)) != 1:
             raise ValueError("Cannot compare legacy and V2 profiles")
         for index, label in ((0, "profiling contract"), (1, "genome reference/annotation")):
-            if all(k[index] for k in known) and known[0][index] != known[1][index]:
+            if not all(k[index] for k in known):
+                continue
+            if index == 0:
+                from metatrawl.provenance import contract_differences
+                if not contract_differences(known[0][0], known[1][0]):
+                    continue
+            if known[0][index] != known[1][index]:
                 raise ValueError(f"Pair uses incompatible {label}")
 
     def _execute(self, action):

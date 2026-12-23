@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import errno
 import hashlib
 import json
@@ -29,6 +29,8 @@ from metatrawl import db
 from metatrawl import healthcheck
 from metatrawl import matrix_hdf5
 from metatrawl import provenance
+from metatrawl.gene_calling import get_gene_calling_engine
+from metatrawl.references import LocalReferenceResolver, NCBIAssemblyResolver, Resolution, reference_id
 from metatrawl.config import (
     MATRIX_COMPARE_KERNEL_DEFAULT,
     MatrixCompareConfig,
@@ -38,11 +40,11 @@ from metatrawl.config import (
     normalize_matrix_compare_kernel,
 )
 from metatrawl.execution import WorkflowRuntime
+from metatrawl.staging import StageIO, staging_path
 from metatrawl.logging import ThrottledMatrixLogger, WorkflowLogger
 from metatrawl.sylph import numeric_column, read_sylph_table
 
 
-ACCESSION_PATTERN = re.compile(r"\b((?:GC[AF])_\d+(?:\.\d+)?)", re.IGNORECASE)
 SYLPH_GENOME_COLUMNS = ["Genome_file", "genome_file", "genome", "Genome", "Reference", "reference", "target"]
 SYLPH_ABUNDANCE_COLUMNS = ["eff_cov", "genome_cov", "abundance", "relative_abundance", "rel_abundance", "Taxonomic_abundance"]
 
@@ -1393,6 +1395,70 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+@dataclass(frozen=True)
+class ReferencePlan:
+    contract: dict
+    sylph_sha256: str | None
+    directory: Path | None
+
+    @property
+    def scope(self):
+        return self.contract["scope"]
+
+
+def _reference_plan(conn, profile, *, sylph_db, reference_dir, fixed, logger):
+    if fixed and (reference_dir or profile.gene_calling_engine):
+        raise ValueError("Fixed references bypass reference resolution and gene calling. "
+                         "Remove --reference-dir and gene_calling_engine.")
+    contract = provenance.profiling_contract(profile, scope=provenance.database_scope(conn), fixed=fixed)
+    digest = None
+    if not fixed and sylph_db is not None:
+        path = _resolve_existing_sylph_db(sylph_db)
+        logger.emit(step="sylph-db", status="hashing", path=path)
+        digest = provenance.sha256_file(path)
+        logger.emit(step="sylph-db", status="hashed", sha256=digest)
+    return ReferencePlan(contract, digest, reference_dir)
+
+
+def _workflow_cache(cache_dir, config, runtime, logger, plan, resolutions, allow):
+    engine = get_gene_calling_engine(plan.scope, config.profile.gene_calling_engine)
+
+    def download(accession, output, **kwargs):
+        cache.download_genome_with_datasets(
+            accession, output, **kwargs,
+            command_runner=lambda cmd: runtime.run("genome_download", cmd, sample=accession))
+
+    resolver = (LocalReferenceResolver(plan.directory) if plan.directory is not None
+                else NCBIAssemblyResolver(download))
+
+    def call_genes(genome, output):
+        # Keep local crash retries, without multiplying configured stage retries.
+        stage = config.stage("gene_calling")
+        retry_delays = () if stage.retries or stage.execution == "slurm" else cache.PRODIGAL_RETRY_DELAYS
+        cache.run_gene_caller(
+            genome, output, engine=engine, threads=runtime.threads("gene_calling"),
+            retry_delays=retry_delays,
+            command_runner=lambda command: launch_caller(command, genome, output),
+        )
+
+    def launch_caller(command, genome, output):
+        # Probe on the compute node: the coordinator may have a different environment.
+        checks = [f"command -v {shlex.quote(tool)} >/dev/null || "
+                  f"{{ echo {shlex.quote('Gene caller requires ' + tool + ' in PATH')} >&2; exit 127; }}"
+                  for tool in engine.required_executables()]
+        if engine.version_args:
+            version = shlex.join([command[0], *engine.version_args])
+            checks.append(f"{version} > {shlex.quote(str(output.with_suffix('.version')))} 2>&1 || true")
+        runtime.run_shell("gene_calling", "; ".join([*checks, "exec " + shlex.join(command)]), sample=genome.stem)
+
+    return cache.GenomeCache(
+        cache_dir, logger=logger, engine=engine, caller_runner=call_genes,
+        resolutions=resolutions, allow_changes=allow, resolver=resolver,
+        download_workers=config.stage("genome_download").workers,
+        prodigal_workers=config.stage("gene_calling").workers,
+    )
+
+
 def profile_sra_runs(
     *,
     run_ids: list[str],
@@ -1410,6 +1476,8 @@ def profile_sra_runs(
     logger: WorkflowLogger | None = None,
     raise_on_error: bool = True,
     completion_callback: Callable[[str], None] | None = None,
+    reference_dir: Path | None = None,
+    reference_plan: ReferencePlan | None = None,
     allow_incompatible_profiles: bool = False,
 ) -> dict[str, str]:
     """Profile SRA runs, retaining failed stage outputs for resumable retries.
@@ -1423,6 +1491,16 @@ def profile_sra_runs(
     workflow_config = workflow_config or WorkflowConfig.legacy(threads=threads, sample_count=len(run_ids))
     with db.connect(db_file) as conn:
         sample_inputs = db.sample_inputs_for_runs(conn, run_ids)
+        if reference_plan is None:
+            fixed = _fixed_reference_mode(reference_genome=reference_genome,
+                                          reference_genome_genes=reference_genome_genes, reference_stb=reference_stb)
+            reference_plan = _reference_plan(conn, workflow_config.profile, sylph_db=sylph_db,
+                                             reference_dir=reference_dir, fixed=fixed, logger=logger)
+            check_id = provenance.start_run(conn, contract=reference_plan.contract,
+                details={"command": "profile-sra-preflight", "sylph_sha256": reference_plan.sylph_sha256},
+                allow=allow_incompatible_profiles)
+            provenance.finish_run(conn, check_id, "complete")
+        resolutions = provenance.load_resolutions(conn)
     runtime = WorkflowRuntime(workflow_config, state_dir=Path(scratch_dir), logger=logger, runner=subprocess.run)
     fixed_reference = _prepare_fixed_reference_context(
         reference_genome=reference_genome,
@@ -1436,22 +1514,11 @@ def profile_sra_runs(
     )
     cache_manager: cache.GenomeCache | None = None
     if fixed_reference is None:
-        cache_manager = cache.GenomeCache(
-            cache_dir,
-            logger=logger,
-            downloader=lambda accession, output: cache.download_genome_with_datasets(
-                accession,
-                output,
-                command_runner=lambda command: runtime.run("genome_download", command, sample=accession),
-            ),
-            prodigal_runner=lambda genome, output: cache.run_prodigal_gene_fasta(
-                genome,
-                output,
-                command_runner=lambda command: runtime.run("prodigal", command, sample=genome.stem),
-            ),
-            download_workers=workflow_config.stage("genome_download").workers,
-            prodigal_workers=workflow_config.stage("prodigal").workers,
-        )
+        cache_manager = _workflow_cache(cache_dir, workflow_config, runtime, logger, reference_plan,
+                                        resolutions, allow_incompatible_profiles)
+        logger.emit(step="gene-calling", status="configured", scope=reference_plan.scope,
+                    engine=reference_plan.contract["gene_calling"]["engine"],
+                    gene_range_dir=getattr(cache_manager, "gene_ranges_dir", None))
         sylph_db = _resolve_existing_sylph_db(sylph_db) if sylph_db is not None else None
     elif sylph_db is not None:
         logger.emit(step="sylph", status="skipped-fixed-reference", syldb=sylph_db)
@@ -1470,6 +1537,7 @@ def profile_sra_runs(
                 return False
             future = executor.submit(
                 _profile_one_sra_run,
+                reference_plan=reference_plan,
                 run_id=run_id,
                 sample_input=sample_inputs[run_id],
                 cache_manager=cache_manager,
@@ -1543,6 +1611,7 @@ def sync_remaining_profiles(
     threads: int = 8,
     workflow_config: WorkflowConfig | None = None,
     check_dependencies: bool = True,
+    reference_dir: Path | None = None,
     cleanup_outputs: bool = True,
     allow_incompatible_profiles: bool = False,
     logger: WorkflowLogger | None = None,
@@ -1554,6 +1623,10 @@ def sync_remaining_profiles(
         reference_genome_genes=reference_genome_genes,
         reference_stb=reference_stb,
     )
+    with db.connect(db_file) as conn:
+        run_ids = db.remaining_runs(conn)
+        scope = provenance.database_scope(conn)
+    workflow_config = workflow_config or WorkflowConfig.legacy(threads=threads, sample_count=len(run_ids))
     if check_dependencies:
         logger.emit(step="dependency-check", status="start")
         required_executables = healthcheck.REQUIRED_EXECUTABLES
@@ -1565,27 +1638,31 @@ def sync_remaining_profiles(
         if fixed_reference_mode:
             skipped = {"sylph", "datasets", "prodigal"}
             required_executables = tuple(command for command in required_executables if command not in skipped)
+        else:
+            caller = get_gene_calling_engine(scope, workflow_config.profile.gene_calling_engine)
+            stage = workflow_config.stage("gene_calling")
+            skipped = {"prodigal"}
+            if reference_dir:
+                skipped.add("datasets")
+            required_executables = tuple(command for command in required_executables if command not in skipped)
+            if stage.execution == "local" and "PATH" not in stage.environment:
+                required_executables += caller.required_executables()
         healthcheck.assert_dependencies(healthcheck.collect_checks(executables=required_executables))
         logger.emit(step="dependency-check", status="done")
-
-    with db.connect(db_file) as conn:
-        run_ids = db.remaining_runs(conn)
 
     if not run_ids:
         logger.emit(step="sync", status="done", remaining=0, imported=0)
         return SyncSummary(requested=0, imported=0, skipped=0, failed=0, cleaned_files=0)
 
-    workflow_config = workflow_config or WorkflowConfig.legacy(
-        threads=threads,
-        sample_count=len(run_ids),
-    )
     with db.connect(db_file) as conn:
+        plan = _reference_plan(conn, workflow_config.profile, sylph_db=sylph_db, reference_dir=reference_dir,
+                               fixed=fixed_reference_mode, logger=logger)
         workflow_run_id = provenance.start_run(
-            conn, contract=provenance.profiling_contract(workflow_config.profile),
+            conn, contract=plan.contract,
             allow=allow_incompatible_profiles,
             details={"command": "sync-profile", "software": provenance.package_versions(),
                      "config": provenance.operational_config(workflow_config), "db": str(db_file),
-                     "fixed_reference": fixed_reference_mode},
+                     "fixed_reference": fixed_reference_mode, "sylph_sha256": plan.sylph_sha256},
         )
     logger.emit(step="sync", status="start", remaining=len(run_ids), output_dir=output_dir)
     skipped = 0
@@ -1602,6 +1679,7 @@ def sync_remaining_profiles(
     run_status = "failed"
     try:
         failures = profile_sra_runs(
+            reference_plan=plan,
             run_ids=run_ids,
             db_file=db_file,
             cache_dir=cache_dir,
@@ -1762,6 +1840,7 @@ def _profile_one_sra_run(
     accessions_dir: Path | None,
     runtime: WorkflowRuntime,
     profile_config: ProfileConfig,
+    reference_plan: ReferencePlan | None = None,
     logger: WorkflowLogger,
     allow_incompatible_profiles: bool = False,
 ) -> None:
@@ -1772,6 +1851,15 @@ def _profile_one_sra_run(
         reference_key=fixed_reference.reference_key if fixed_reference is not None else None,
         collect_codons=profile_config.collect_codons,
     ):
+        if reference_plan:
+            manifest = provenance.read_manifest(Path(output_dir) / f"{run_id}.profile.parquet", run_id)
+            if manifest:
+                changes = provenance.contract_differences(manifest["contract"], reference_plan.contract)
+                if manifest["details"].get("sylph_sha256") != reference_plan.sylph_sha256:
+                    changes.append("sylph.database_hash")
+                if changes:
+                    raise ValueError(f"sample={run_id} published checkpoint differs: {changes}. "
+                                     "Import the original bundle separately or use a new output directory.")
         logger.emit(
             sample=run_id,
             step="checkpoint",
@@ -1783,6 +1871,18 @@ def _profile_one_sra_run(
         _remove_published_sylph_outputs(Path(output_dir), run_id)
     sample_scratch = Path(scratch_dir) / run_id
     sample_scratch.mkdir(parents=True, exist_ok=True)
+    if reference_plan:
+        checkpoint = sample_scratch / "selection.json"
+        current = {"scope": reference_plan.scope, "sylph_sha256": reference_plan.sylph_sha256,
+                   "gene_calling": reference_plan.contract["gene_calling"],
+                   "reference_dir": str(reference_plan.directory.resolve()) if reference_plan.directory else None}
+        if checkpoint.exists() and json.loads(checkpoint.read_text()) != current:
+            raise ValueError(f"sample={run_id} reference selection checkpoint changed. Use a new scratch directory.")
+        if not checkpoint.exists():
+            if ((sample_scratch / "accessions.txt").exists() or (sample_scratch / "reference").exists()) and (
+                    reference_plan.scope != "prokaryotic" or reference_plan.sylph_sha256 or reference_plan.directory):
+                raise ValueError(f"sample={run_id} legacy reference selection is unknown. Use a new scratch directory.")
+            _write_checkpoint(checkpoint, current)
     if fixed_reference is not None:
         _checkpoint_fixed_reference(sample_scratch, fixed_reference.reference_key, run_id=run_id, logger=logger)
     reads_dir = sample_scratch / "reads"
@@ -1812,31 +1912,8 @@ def _profile_one_sra_run(
             )
         else:
             logger.emit(sample=run_id, step="download", status="start")
-            download_threads = runtime.threads("sra_download")
-            if not _valid_file(sra_archive):
-                sra_dir.mkdir(parents=True, exist_ok=True)
-                runtime.run(
-                    "sra_download",
-                    ["prefetch", "--max-size", "u", "--output-directory", str(sra_dir), run_id],
-                    sample=run_id,
-                )
-            else:
-                logger.emit(sample=run_id, step="prefetch", status="cached", file=sra_archive)
-            if not _valid_file(sra_archive):
-                raise RuntimeError(
-                    f"sample={run_id} step=download prefetch completed but the expected SRA archive "
-                    f"is missing or empty: {sra_archive}. Check the prefetch output and stage "
-                    "working directory; rerun sync-profile to retry the download."
-                )
-            runtime.run(
-                "sra_download",
-                _fasterq_command(
-                    sample_scratch=sample_scratch, sra_archive=sra_archive, threads=download_threads,
-                ),
-                sample=run_id,
-            )
             conversion_dir = sample_scratch / ".fasterq"
-            fastqs = _sample_fastqs(conversion_dir)
+            fastqs = _download_and_convert(runtime, run_id, sample_scratch, sra_archive, logger)
             for fastq in fastqs:
                 fastq.replace(reads_dir / fastq.name)
             fastqs = [reads_dir / fastq.name for fastq in fastqs]
@@ -1915,13 +1992,12 @@ def _profile_one_sra_run(
         if output_dir is not None and _valid_file(sylph_output):
             output_dir.mkdir(parents=True, exist_ok=True)
             published_sylph = output_dir / f"{run_id}.sylph.tsv"
-            if not _valid_file(published_sylph):
-                _atomic_copy(sylph_output, published_sylph)
-                logger.emit(sample=run_id, step="sylph", status="published", file=published_sylph)
+            _atomic_copy(sylph_output, published_sylph)
+            logger.emit(sample=run_id, step="sylph", status="published", file=published_sylph)
 
         accessions = cache.read_accessions_file(accessions_file)
         reference_dir = sample_scratch / "reference"
-        reference = _cached_reference(reference_dir)
+        reference = _cached_reference(reference_dir, require_metadata=reference_plan is not None)
         if reference is None:
             if cache_manager is None:
                 raise RuntimeError(f"sample={run_id} step=cache genome cache is unavailable")
@@ -1930,12 +2006,17 @@ def _profile_one_sra_run(
                 output_dir=reference_dir,
                 sample=run_id,
             )
+            _write_checkpoint(reference_dir / "resolution.json", {
+                "resolutions": {k: asdict(v) for k, v in (reference.resolutions or {}).items()},
+                "callers": reference.callers or {},
+            })
         else:
             logger.emit(sample=run_id, step="cache", status="cached-reference", reference=reference.reference_fasta)
     logger.emit(sample=run_id, step="profile", status="ready", reference=reference.reference_fasta)
     if output_dir is not None:
         _run_alignment_and_profile(
             run_id=run_id,
+            reference_plan=reference_plan,
             sample_scratch=sample_scratch,
             reference=reference,
             output_dir=output_dir,
@@ -1950,6 +2031,52 @@ def _profile_one_sra_run(
 
 def _valid_file(path: Path) -> bool:
     return path.is_file() and path.stat().st_size > 0
+
+
+def _download_and_convert(runtime, run_id, sample_scratch, sra_archive, logger):
+    threads = runtime.threads("sra_download")
+    root = staging_path(runtime, "sra_download")
+    conversion = sample_scratch / ".fasterq"
+    if root:
+        (sample_scratch / "fastq_conversion.pending").touch()
+        # Never mix the results of a retry with FASTQs from an interrupted conversion.
+        destination = conversion / uuid.uuid4().hex
+        stage = StageIO(root, destination)
+        commands = ["mkdir -p sra tmp"]
+        archive = Path("sra") / run_id / sra_archive.name
+        if _valid_file(sra_archive):
+            stage.input(sra_archive, str(archive.parent))
+        else:
+            commands.append(shlex.join(["prefetch", "--max-size", "u", "--output-directory", "sra", run_id]))
+        commands.append(f"test -s {shlex.quote(str(archive))} || "
+                        "{ echo 'Missing or empty SRA archive after prefetch' >&2; exit 1; }")
+        commands.append(shlex.join(["fasterq-dump", str(archive), "--outdir", "out",
+                                    "--threads", str(threads), "--force", "--temp", "tmp"]))
+        destination.mkdir(parents=True)
+        try:
+            stage.run(runtime, "sra_download", run_id, "\n".join(commands), fastqs=True)
+            return _sample_fastqs(destination)
+        except BaseException:
+            # Only this attempt's handoff is disposable, not the shared archive.
+            shutil.rmtree(destination)
+            raise
+
+    sra_dir = sra_archive.parent.parent
+    if not _valid_file(sra_archive):
+        sra_dir.mkdir(parents=True, exist_ok=True)
+        runtime.run("sra_download", ["prefetch", "--max-size", "u", "--output-directory", str(sra_dir), run_id],
+                    sample=run_id)
+    else:
+        logger.emit(sample=run_id, step="prefetch", status="cached", file=sra_archive)
+    if not _valid_file(sra_archive):
+        raise RuntimeError(
+            f"sample={run_id} step=download prefetch completed but the expected SRA archive "
+            f"is missing or empty: {sra_archive}. Check the prefetch output and stage "
+            "working directory; rerun sync-profile to retry the download."
+        )
+    runtime.run("sra_download", _fasterq_command(
+        sample_scratch=sample_scratch, sra_archive=sra_archive, threads=threads), sample=run_id)
+    return _sample_fastqs(conversion)
 
 
 def _fasterq_command(*, sample_scratch: Path, sra_archive: Path, threads: int) -> list[str]:
@@ -2088,11 +2215,23 @@ def _remove_path(path: Path) -> int:
     return size
 
 
-def _cached_reference(reference_dir: Path) -> cache.PreparedReference | None:
+def _write_checkpoint(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(provenance.canonical(data))
+    tmp.replace(path)
+
+
+def _cached_reference(reference_dir: Path, *, require_metadata=False) -> cache.PreparedReference | None:
+    info_file = reference_dir / "resolution.json"
+    if require_metadata and not info_file.is_file():
+        return None
+    info = json.loads(info_file.read_text()) if info_file.exists() else {}
     reference = cache.PreparedReference(
         reference_fasta=reference_dir / "reference.fna",
         gene_fasta=reference_dir / "genes.fna",
         stb_file=reference_dir / "reference.stb",
+        resolutions={k: Resolution(**v) for k, v in info.get("resolutions", {}).items()},
+        callers=info.get("callers", {}),
     )
     if all(_valid_file(path) for path in (reference.reference_fasta, reference.gene_fasta, reference.stb_file)):
         return reference
@@ -2139,6 +2278,7 @@ def _run_alignment_and_profile(
     output_dir: Path,
     runtime: WorkflowRuntime | _DirectRuntime | None = None,
     profile_config: ProfileConfig | None = None,
+    reference_plan: ReferencePlan | None = None,
     fixed_reference: FixedReferenceContext | None = None,
     threads: int | None = None,
     logger: WorkflowLogger,
@@ -2148,7 +2288,8 @@ def _run_alignment_and_profile(
     runtime = runtime or _DirectRuntime(threads or 1)
     profile_config = profile_config or ProfileConfig()
     engine = get_alignment_engine(profile_config.alignment_engine)
-    scientific_contract = provenance.profiling_contract(profile_config)
+    scientific_contract = (reference_plan.contract if reference_plan else
+                           provenance.profiling_contract(profile_config, fixed=fixed_reference is not None))
     if reference.stb_file is None:
         raise ValueError(f"sample={run_id} step=profile missing STB file from cache reference preparation")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2166,7 +2307,7 @@ def _run_alignment_and_profile(
         legacy_marker.touch()
     if settings_checkpoint.exists():
         previous = json.loads(settings_checkpoint.read_text())
-        changes = provenance.differences(previous, scientific_contract)
+        changes = provenance.contract_differences(previous, scientific_contract)
         if changes:
             raise ValueError(f"sample={run_id} checkpoint settings differ: {'; '.join(changes)}. "
                              "Use a new scratch directory to regenerate this sample.")
@@ -2245,17 +2386,7 @@ def _run_alignment_and_profile(
                     read_layout=read_layout, fastq_files=len(fastqs), bam=bam_file)
         temporary_bam = bam_file.with_suffix(".bam.tmp")
         temporary_bam.unlink(missing_ok=True)
-        runtime.run_shell(
-            "alignment",
-            _build_alignment_command(
-                reference_fasta=reference.reference_fasta,
-                fastqs=fastqs,
-                threads=runtime.threads("alignment"),
-                bam_file=temporary_bam,
-                alignment_engine=engine.name,
-            ),
-            sample=run_id,
-        )
+        engine.align(runtime, reference.reference_fasta, fastqs, temporary_bam, sample=run_id)
         if not _valid_file(temporary_bam):
             raise RuntimeError(f"sample={run_id} step=align did not produce a non-empty BAM: {temporary_bam}")
         _validate_bam(temporary_bam, run_id=run_id)
@@ -2348,11 +2479,7 @@ def _run_alignment_and_profile(
         # Omitting the built-in default also supports older ZipStrain installs.
         if profile_config.backend != "python":
             profile_command.extend(["--backend", profile_config.backend])
-        runtime.run(
-            "profile",
-            profile_command,
-            sample=run_id,
-        )
+        _execute_profile(runtime, run_id, profile_command)
         _publish_profile_outputs(
             run_id=run_id, profile_work=profile_work, output_dir=output_dir,
             gene_info_file=gene_range_table, collect_codons=profile_config.collect_codons,
@@ -2362,6 +2489,9 @@ def _run_alignment_and_profile(
             contract=scientific_contract, references=references,
             details={"software": provenance.package_versions(), "software_scope": "coordinator",
                      "profile_backend": profile_config.backend,
+                     "sylph_sha256": reference_plan.sylph_sha256 if reference_plan else None,
+                     "reference_resolutions": {k: asdict(v) for k, v in (reference.resolutions or {}).items()},
+                     "gene_callers": reference.callers or {},
                      "alignment_engine": engine.name,
                      "legacy_checkpoint_acknowledged": legacy_checkpoint,
                      "input": {"type": sample_input.input_type,
@@ -2588,11 +2718,30 @@ def _ensure_reference_fai(*, profile_work: Path, run_id: str, logger: WorkflowLo
     return fai_file
 
 
-def _build_alignment_command(
-    *, reference_fasta: Path, fastqs: list[Path], threads: int, bam_file: Path,
-    alignment_engine: str = "bowtie2",
-) -> str:
-    return get_alignment_engine(alignment_engine).bam_command(reference_fasta, fastqs, threads, bam_file)
+def _execute_profile(runtime, run_id: str, command: list[str]) -> None:
+    root = staging_path(runtime, "profile")
+    if not root:
+        runtime.run("profile", command, sample=run_id)
+        return
+    # Keep the original, persistent paths in the sample's provenance manifest.
+    local = command.copy()
+    output_index = local.index("--output-dir") + 1
+    stage = StageIO(root, Path(local[output_index]))
+    local[output_index] = "out"
+    for option in ("--bam-file", "--bed-file", "--stb-file", "--null-model",
+                   "--gene-range-table", "--reference-fasta", "--profiling-contract"):
+        index = local.index(option) + 1
+        source = Path(local[index])
+        local[index] = str(stage.input(source))
+        if option == "--reference-fasta":
+            stage.input(Path(f"{source}.fai"))
+        elif option == "--gene-range-table":
+            stage.input(source.with_name("reference_codons.parquet"))
+    tables = ["profile", "genome_stats", "gene_stats"]
+    if "--collect-codons" in command:
+        tables.append("codon_counts")
+    outputs = [Path(f"{run_id}_{table}.parquet") for table in tables]
+    stage.run(runtime, "profile", run_id, shlex.join(local), outputs=[outputs])
 
 
 def _run_alignment_shell(*, command: str, sample: str) -> None:
@@ -2693,11 +2842,20 @@ def _run_sylph_profile(
             sample=run_id, step="sylph", status="orphan-fastq-skipped",
             file=orphans[0], reason="singletons retained for alignment",
         )
+    root = staging_path(runtime, "sylph")
+    if root:
+        stage = StageIO(root, output_file.parent)
+        fastqs = [stage.input(path, f"reads/{i}") for i, path in enumerate(fastqs)]
+        sylph_db = sylph_db.absolute()
     if len(fastqs) == 2:
         cmd = ["sylph", "profile", str(sylph_db), "-1", str(fastqs[0]), "-2", str(fastqs[1]), "-t", str(runtime.threads("sylph"))]
     else:
         cmd = ["sylph", "profile", str(sylph_db), *[str(path) for path in fastqs], "-t", str(runtime.threads("sylph"))]
-    runtime.run("sylph", cmd, sample=run_id, stdout_file=output_file)
+    if root:
+        command = shlex.join(cmd) + " > " + shlex.quote(f"out/{output_file.name}")
+        stage.run(runtime, "sylph", run_id, command, outputs=[[output_file]])
+    else:
+        runtime.run("sylph", cmd, sample=run_id, stdout_file=output_file)
 
 
 def _resolve_existing_sylph_db(sylph_db: Path | str) -> Path:
@@ -2723,21 +2881,7 @@ def extract_accessions_from_sylph_table(sylph_output: Path) -> list[str]:
     table = _filter_nonzero_abundance_rows(table)
     if table.is_empty():
         return []
-    accessions = (
-        table.select(
-            pl.col(genome_col)
-            .cast(pl.Utf8)
-            .str.extract(ACCESSION_PATTERN.pattern, 1)
-            .str.to_uppercase()
-            .alias("accession")
-        )
-        .drop_nulls("accession")
-        .unique()
-        .sort("accession")
-        .get_column("accession")
-        .to_list()
-    )
-    return [str(accession) for accession in accessions]
+    return sorted({reference_id(value) for value in table[genome_col].cast(pl.String).drop_nulls()})
 
 
 def _read_sylph_table(path: Path) -> pl.DataFrame:

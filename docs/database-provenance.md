@@ -5,15 +5,15 @@ A database receives a permanent UUID when it is created. Renaming, copying, or
 moving the file preserves the UUID; it is an identity, not a checksum. Two
 copies can subsequently diverge.
 
-## Older databases are read-only
+## Which databases can I update?
 
-**MetaTrawl 2 writes only to databases that MetaTrawl 2 created.** Every older
-database stays readable, but any command that would write to it stops with an
-error before changing the file:
+MetaTrawl 2.2 writes schema v3. Native v2 projects need a one-time,
+[explicit metadata migration](scopes.md). Read-only queries do not upgrade a database.
 
-| Database | Created by | MetaTrawl 2 | Keep writing with |
+| Database | Created by | MetaTrawl 2.2 | Keep writing with |
 | --- | --- | --- | --- |
-| Schema v2, origin `new` | MetaTrawl 2 | read and write | MetaTrawl 2 |
+| Schema v3 | MetaTrawl 2.2 | read and write | MetaTrawl 2.2 |
+| Schema v2, origin `new` | MetaTrawl 2.0/2.1 | read-only until migrated | 2.0/2.1 or migrate to v3 |
 | Schema v1 | MetaTrawl 1.x | read-only | MetaTrawl 1.x |
 | Unversioned (no `database_metadata` table) | MetaTrawl 0.x | read-only | MetaTrawl 0.x or 1.x |
 | Schema v2, origin `legacy-adopted` | MetaTrawl 2.0.x opening a 0.x file | read-only | none; see below |
@@ -31,7 +31,7 @@ pair = open_database("old_project.duckdb").pair(
 
 To keep profiling an older project with its original settings, use the release
 or container that created it. To profile with ZipStrain 2, start a new database.
-There is no in-place upgrade: an older database holds ZipStrain 1 profiles made
+There is no in-place upgrade for ZipStrain 1 profiles. These profiles were made
 with different defaults (for example `min_freq`), and relabelling the file would
 not change how those profiles were made.
 
@@ -40,7 +40,7 @@ write. Such files are marked `legacy-adopted`, MetaTrawl 1.x refuses to write
 to them, and MetaTrawl 2.1 opens them read-only. A backup taken before the
 adoption still works with MetaTrawl 0.x and 1.x.
 
-A file is created as a new v2 database only when it is missing or empty. A
+A file is created as a new v3 database only when it is missing or empty. A
 newer, unsupported schema is rejected before modification, even for reads.
 Overrides cannot bypass any of these checks.
 
@@ -61,7 +61,7 @@ metadata = open_database("metatrawl.duckdb").metadata()
 ```
 
 The `workflow_runs`, `profiling_contracts`, `sample_provenance`,
-`profile_references`, and `provenance_events` tables are ordinary queryable
+`profile_references`, `reference_resolutions` (v3), and `provenance_events` tables are ordinary queryable
 DuckDB tables. Workflow history records resolved operational settings, start/end
 times, and completion status. Environment values are redacted. An abruptly killed
 process can leave a run marked `running`; sample imports remain transactional.
@@ -70,14 +70,14 @@ process can leave a run marked `running`; sample imports remain transactional.
 
 `sync-profile` resolves effective settings before starting workers. The first
 accepted contract establishes the project's baseline. Later runs with different
-quality thresholds, allele-frequency filters, read policies, alignment settings,
+quality thresholds, allele-frequency filters, read policies, alignment or gene-calling settings,
 or null-model settings are rejected with a field-by-field explanation.
 
 Worker counts, RAM, queues, retries, and Slurm settings are operational settings,
 not scientific incompatibilities. The intentional single-ended `all-mapped`
 override is recorded per sample without conflicting with the requested paired
 policy. Different sample-specific Sylph reference sets are allowed. Reference
-sequences, scaffold names/lengths, and Prodigal gene identities/coordinates are
+sequences, scaffold names/lengths, and gene identities/coordinates are
 fingerprinted per genome, so the same genome name cannot silently change meaning.
 Null-model file identities are also checked when available.
 

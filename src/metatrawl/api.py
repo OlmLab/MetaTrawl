@@ -35,6 +35,16 @@ class MetaTrawlDatabase:
         """Return a genome-centric view across all samples."""
         return GenomeView(self.path, _required_text(genome, "genome"))
 
+    @property
+    def scope(self) -> str | None:
+        """Return this project's scope without upgrading its schema."""
+        with registry.connect_read_only(self.path) as conn:
+            return provenance.database_scope(conn)
+
+    def reference_resolutions(self) -> Query:
+        """Query requested and effective reference IDs recorded since schema v3."""
+        return Query(self.path, "SELECT * FROM reference_resolutions ORDER BY requested")
+
     def metadata(self) -> dict:
         """Read schema identity and profiling contracts without migrating old data."""
         with duckdb.connect(str(self.path), read_only=True) as conn:

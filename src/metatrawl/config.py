@@ -9,11 +9,13 @@ from typing import Any
 
 from metatrawl.alignment import get_alignment_engine
 
+STAGED_STAGES = {"sra_download", "sylph", "bowtie_build", "alignment", "profile"}
+
 STAGE_NAMES = (
     "sra_download",
     "sylph",
     "genome_download",
-    "prodigal",
+    "gene_calling",
     "prepare_profile",
     "bowtie_build",
     "alignment",
@@ -55,6 +57,8 @@ class StageConfig:
     retry_delay_seconds: float = 0.0
     environment: dict[str, str] = field(default_factory=dict)
     slurm: SlurmConfig = field(default_factory=SlurmConfig)
+    node_local: bool = False
+    node_local_path: str = "/tmp"
 
 @dataclass(frozen=True)
 class MatrixBuildConfig:
@@ -139,6 +143,7 @@ class ProfileConfig:
     read_inclusion: str = "paired"
     backend: str = "python"
     alignment_engine: str = "bowtie2"
+    gene_calling_engine: str | None = None
     collect_codons: bool = False
     allele_integration: str = "consensus"
     null_model: NullModelConfig = field(default_factory=NullModelConfig)
@@ -178,6 +183,8 @@ class WorkflowConfig:
     genome_view: GenomeViewConfig = field(default_factory=GenomeViewConfig)
 
     def stage(self, name: str) -> StageConfig:
+        if name == "prodigal":
+            name = "gene_calling"
         try:
             return self.stages[name]
         except KeyError as exc:
@@ -189,7 +196,7 @@ class WorkflowConfig:
         stage_threads = max(1, threads // sample_workers)
         stages = {name: StageConfig(workers=sample_workers, threads=stage_threads) for name in STAGE_NAMES}
         stages["genome_download"] = StageConfig(workers=4, threads=1)
-        stages["prodigal"] = StageConfig(workers=1, threads=1)
+        stages["gene_calling"] = StageConfig(workers=1, threads=1)
         stages["matrix_build"] = StageConfig(workers=1, threads=max(1, threads))
         stages["matrix_compare"] = StageConfig(workers=1, threads=max(1, threads))
         stages["genome_view"] = StageConfig(workers=1, threads=max(1, threads))
@@ -215,9 +222,20 @@ def load_workflow_config(path: Path | None, *, threads: int, sample_count: int) 
 def _parse(raw: dict[str, Any], *, threads: int, sample_count: int) -> WorkflowConfig:
     defaults = WorkflowConfig.legacy(threads=threads, sample_count=sample_count)
     sample_workers = _positive(raw.get("sample_workers", defaults.sample_workers), "sample_workers")
+    staging = raw.get("node_local", {})
+    if not isinstance(staging, dict) or set(staging) - {"path"}:
+        raise ValueError("node_local must be a table with an optional path.")
+    default_root = staging.get("path", "/tmp")
+    if not isinstance(default_root, str) or not default_root.strip():
+        raise ValueError("node_local.path must be a nonempty directory path.")
     stage_values = raw.get("stages", {})
     if not isinstance(stage_values, dict):
         raise ValueError("stages must be a TOML table or JSON object.")
+    if "prodigal" in stage_values:
+        if "gene_calling" in stage_values:
+            raise ValueError("Use either stages.gene_calling or its legacy alias stages.prodigal, not both.")
+        stage_values = dict(stage_values)
+        stage_values["gene_calling"] = stage_values.pop("prodigal")
     unknown = set(stage_values) - set(STAGE_NAMES)
     if unknown:
         raise ValueError(f"Unknown workflow stages: {', '.join(sorted(unknown))}")
@@ -227,6 +245,14 @@ def _parse(raw: dict[str, Any], *, threads: int, sample_count: int) -> WorkflowC
         value = stage_values.get(name, {})
         if not isinstance(value, dict):
             raise ValueError(f"stages.{name} must be a table/object.")
+        node_local = value.get("node_local", False)
+        if not isinstance(node_local, bool):
+            raise ValueError(f"stages.{name}.node_local must be true or false.")
+        if node_local and name not in STAGED_STAGES:
+            raise ValueError(f"Node-local staging is not supported for stages.{name}.")
+        root = value.get("node_local_path", default_root)
+        if not isinstance(root, str) or not root.strip():
+            raise ValueError(f"stages.{name}.node_local_path must be a nonempty directory path.")
         execution = str(value.get("execution", default.execution)).lower()
         if execution not in {"local", "slurm"}:
             raise ValueError(f"stages.{name}.execution must be 'local' or 'slurm'.")
@@ -234,6 +260,8 @@ def _parse(raw: dict[str, Any], *, threads: int, sample_count: int) -> WorkflowC
         if not isinstance(slurm_value, dict):
             raise ValueError(f"stages.{name}.slurm must be a table/object.")
         stages[name] = StageConfig(
+            node_local=node_local,
+            node_local_path=root,
             workers=_positive(value.get("workers", default.workers), f"stages.{name}.workers"),
             threads=_positive(value.get("threads", default.threads), f"stages.{name}.threads"),
             execution=execution,
@@ -294,6 +322,7 @@ def _parse(raw: dict[str, Any], *, threads: int, sample_count: int) -> WorkflowC
         read_inclusion=read_inclusion,
         backend=normalize_profile_backend(profile.get("backend", ProfileConfig.backend)),
         alignment_engine=get_alignment_engine(profile.get("alignment_engine", ProfileConfig.alignment_engine)).name,
+        gene_calling_engine=_optional_string(profile.get("gene_calling_engine")),
         collect_codons=profile.get("collect_codons", False),
         allele_integration=str(profile.get("allele_integration", "consensus")),
         null_model=NullModelConfig(**null_model),

@@ -21,9 +21,10 @@ It is designed for projects that outgrow collections of loose profile files.
 Samples can be added over time, expensive stages can run locally or through
 Slurm, and every sync command derives its remaining work from durable state.
 
-**MetaTrawl 2.x is based on ZipStrain 2.x.** It creates schema-v2 databases; schema-v1 projects
-remain readable but must use MetaTrawl 1.x for further writes. See the
-[schema-v2 guide](docs/schema-v2.md) before upgrading an existing project.
+**MetaTrawl 2.2 development branch** uses ZipStrain 2.x and creates schema-v3
+databases. Projects default to prokaryotic references (Prodigal). For viral
+references, initialize a separate project with `--scope viral` (Prodigal-GV).
+See [scopes and upgrading](docs/scopes.md) before writing to an existing database.
 
 ## What MetaTrawl Provides
 
@@ -34,7 +35,7 @@ remain readable but must use MetaTrawl 1.x for further writes. See the
 - **Controlled parallelism.** Configure workers, threads, memory, retries, and
   local or Slurm execution independently for each stage.
 - **Shared reference caching.** Concurrent workers reuse downloaded genomes,
-  Prodigal annotations, Bowtie2 indexes, and matrix requirement files.
+  caller-specific gene annotations, Bowtie2 indexes, and matrix requirement files.
 - **Compact storage.** Choose complete positional profiles or allele-mask
   storage for projects focused on popANI.
 - **Native ZipStrain outputs.** Per-genome HDF5 matrices and comparison DuckDB
@@ -108,7 +109,7 @@ pip install "metatrawl==2.1.0"
 ```
 
 The PyPI package installs Python dependencies. Sylph, Bowtie2, Samtools,
-Prodigal, SRA Toolkit, and NCBI Datasets must be installed separately when their
+Prodigal (Prodigal-GV for viral projects), SRA Toolkit, and NCBI Datasets must be installed separately when their
 workflow stages are used.
 
 ### Containers
@@ -176,6 +177,8 @@ metatrawl sync-profile \
 
 Each completed sample is imported transactionally and then removed from scratch.
 Rerunning the command resumes incomplete samples and skips imported samples.
+On clusters with slow shared storage, enable [node-local staging](docs/workflow-configuration.md#node-local-staging)
+independently for download, Sylph, index construction, alignment, or profiling.
 
 Optional null-model settings belong in the workflow configuration:
 
@@ -323,7 +326,8 @@ corresponding database import commits.
 - [Workflow configuration](docs/workflow-configuration.md): local and Slurm settings
 - [Python query API](docs/python-api.md): sample and genome queries
 - [Database provenance](docs/database-provenance.md): versioning and compatibility
-- [Schema v2](docs/schema-v2.md): ZipStrain 2 catalogs, codons, and upgrade boundaries
+- [Project scopes and schema v3](docs/scopes.md): viral references, caller selection, and migration
+- [ZipStrain 2 storage](docs/schema-v2.md): catalogs, codons, and upgrade boundaries
 
 ## Support
 

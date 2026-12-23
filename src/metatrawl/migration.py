@@ -37,6 +37,7 @@ _REGISTRY_TABLES = (
     "workflow_runs",
     "sample_provenance",
     "profile_references",
+    "reference_resolutions",
     "profiling_contract_assets",
     "provenance_events",
 )
@@ -77,10 +78,9 @@ def migrate_full_database(
     output_db.parent.mkdir(parents=True, exist_ok=True)
     source = db.connect_read_only(source_db)
     try:
-        # The output is a writable v2 database, so its source must be one too;
-        # otherwise conversion would relabel v1 or 0.x profiles as v2.
+        # Storage conversion must not silently upgrade older project schemas.
         provenance.check_schema(source, writable=True)
-        target = db.connect(output_db)
+        target = db.connect(output_db, scope=provenance.database_scope(source))
     except Exception:
         source.close()
         raise

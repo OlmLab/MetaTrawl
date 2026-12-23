@@ -1,12 +1,17 @@
 # Samples can overlap cheap stages, while expensive stages have independent limits.
 sample_workers = 12
 
+[node_local]
+path = "/tmp" # Or "${SLURM_TMPDIR}" if supplied by your cluster.
+
 [stages.sra_download]
+node_local = false
 workers = 6
 threads = 4
 execution = "local"
 
 [stages.sylph]
+node_local = false
 workers = 6
 threads = 2
 execution = "local"
@@ -16,7 +21,7 @@ workers = 12
 threads = 1
 execution = "local"
 
-[stages.prodigal]
+[stages.gene_calling]
 workers = 2
 threads = 1
 execution = "local"
@@ -27,11 +32,14 @@ threads = 2
 execution = "local"
 
 [stages.bowtie_build]
+node_local = false
 workers = 1
 threads = 12
 execution = "local"
 
 [stages.alignment]
+node_local = false
+# node_local_path = "/local/scratch/$USER"
 workers = 2
 threads = 16
 execution = "slurm"
@@ -44,6 +52,7 @@ partition = "compute"
 # account = "project-name"
 
 [stages.profile]
+node_local = false
 workers = 2
 threads = 8
 execution = "local"

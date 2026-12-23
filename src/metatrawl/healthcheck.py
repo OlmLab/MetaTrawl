@@ -40,6 +40,7 @@ REQUIRED_PACKAGES = (("torch", "torch"), ("h5py", "h5py"), ("zipstrain_rust_prof
 VERSION_PROBES = {
     "datasets": ["--version"],
     "prodigal": ["-v"],
+    "prodigal-gv": ["-v"],
 }
 
 
